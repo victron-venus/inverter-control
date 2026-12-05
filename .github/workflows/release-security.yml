@@ -4,30 +4,25 @@ name: Release security
   workflow_call: {}
 permissions:
   contents: read
+
+# One definition, four providers. The shared ladder runs this
+# repository's own suite on whichever tier can start it, in the order
+# run.cloud -> GitHub-hosted -> Blacksmith -> self-hosted ARC, so a single
+# run fails over instead of failing. The suite command and its preparation
+# are copied from the job this replaces; only the provider order moved.
 jobs:
   security:
-    runs-on: ${{ fromJSON((vars.CI_RUNNER_MODE == 'self-hosted' || vars.CI_RUNNER_MODE == 'k3s') && (contains(fromJSON('["push","schedule","workflow_dispatch"]'), github.event_name) && github.ref == format('refs/heads/{0}', github.event.repository.default_branch)) && (vars.CI_RUNNER_RELEASE_LABELS || '[]') || '["ubuntu-latest"]') }}
-    timeout-minutes: 15
-    steps:
-      - name: Harden the runner (Audit all outbound calls)
-        uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab # v2.24.0
-        with:
-          egress-policy: audit
-
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
-        with:
-          python-version: '3.12.13'
-      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
-        with:
-          version: 0.13.4
-      - run: bash scripts/ci.sh bandit
-      - name: Block high and critical dependencies, secrets and misconfiguration
-        uses: aquasecurity/trivy-action@475ab18123c21804f6ef7a5d0f5c80d7f136cc78 # master
-        with:
-          scan-type: fs
-          scan-ref: .
-          scanners: vuln,secret,misconfig
-          severity: HIGH,CRITICAL
-          exit-code: '1'
-          skip-dirs: .git,.venv,.venv-ci,release-dist,dist,build
+    name: security
+    uses: victron-venus/venus-os-ci-toolkit/.github/workflows/runner-ladder.yml@bcc15f9f60d06a24a18ade0d1b2c5bf609248a4a
+    permissions:
+      contents: read
+      actions: write
+    with:
+      gate-name: security
+      python-version: "3.12.13"
+      uv-version: "0.13.4"
+      # The scan the replaced job ran before its suite.
+      trivy-scan: true
+      suite-command: |
+        bash scripts/ci.sh bandit
+      suite-timeout-minutes: 15
