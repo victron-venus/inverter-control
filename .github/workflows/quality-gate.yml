@@ -63,7 +63,7 @@ jobs:
     uses: ./.github/workflows/release-security.yml
     permissions:
       contents: read
-      actions: read
+      actions: write
     needs:
       - scope
       - workflow-contracts
