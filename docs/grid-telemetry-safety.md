@@ -14,6 +14,59 @@ Venus calculates the system phase count from the highest phase with an available
 
 Battery, solar and other D-Bus signals do not refresh grid validity. Unchanged grid values remain usable when successful periodic reads revalidate them. Reconciliation uses monotonic time and normally runs every 30 seconds. Required values expire after 40 seconds without revalidation, using the existing 30-second interval plus the 10-second signal-silence budget. Wall-clock corrections do not extend or prematurely expire that budget.
 
+## Phase reference wiring
+
+The controller consumes the published per-phase grid powers as numbers and does
+not correct them. A negative phase power is a valid reading because real export
+exists, so a mis-wired phase reference looks like ordinary telemetry to every
+software validity gate; only a comparison against the physical installation
+finds it.
+
+A phase-aware meter computes each phase as `V(Ln) · I(Ln) · cos φ`, taking the
+voltage from that phase's own voltage input and the current from its own CT.
+Both must reference the same phase conductor. If a phase's voltage input is fed
+from another phase while its CT encircles the intended conductor, the meter
+measures the supply's phase-to-phase angle instead of the load's displacement:
+
+- On a two-of-three-phase service the angle is 120°, so `cos 120° = -0.5`. The
+  phase reads negative with a power factor near 0.5 instead of near 1.
+- On a centre-tapped split-phase service the angle is 180°, so the phase is
+  inverted with an otherwise plausible power factor, which looks exactly like a
+  reversed CT.
+
+In a recorded installation, L2 published **-824 W** at **14.72 A** and power
+factor **0.464**, while the same leg carried about 4.5 kW by independent
+measurement; the aggregate was 4.76 kW where a whole-house measurement showed
+10.4 kW. L1, on its correct reference, published +5605 W at power factor 0.996.
+Treat these as a diagnostic signature, not a correction factor: the reported
+magnitude depends on the load present at the time.
+
+| Observation | Likely cause |
+| --- | --- |
+| Power negative, magnitude unchanged, power factor near 1 | Reversed CT direction |
+| Power negative or far below the independent leg measurement, power factor near 0.5 on that phase | Phase's voltage input on the wrong phase conductor |
+| Current implausibly low, unstable or zero while voltage is normal | CT not closed around the conductor, or around the wrong conductor |
+
+A voltage-only sensor is not a cross-check for this fault. The Emporia Vue
+measures the voltage present on each of its reference inputs and does not
+compare the phase angle between them, so the same mis-wiring leaves its
+channels plausible. Agreement between a voltage-only sensor and the meter does
+not validate the meter's phase reference.
+
+Correct the wiring by re-terminating the voltage input on its intended phase
+conductor. Do not compensate in software: a sign inversion, `abs()`, swapped
+phase labels or an offset would invert genuine export, hide the fault from
+every validity check, and leave the aggregate wrong. After the fix, each phase
+under import should be positive with a power factor near 1, the per-phase
+current should match the independent measurement, and the aggregate should
+agree with it within its uncertainty. `GRID_EXPECTED_SERVICE` and
+`GRID_EXPECTED_PHASES` validate source identity and phase count only; two
+voltage inputs sharing one phase still satisfy them.
+
+Consumers that display a total derived from phase values inherit the same
+error. A low or negative aggregate is a measurement question before it is a
+display question.
+
 ## Control-critical read failures
 
 A read failure is not a source change. The system aggregate and any `com.victronenergy.grid.*` service gate every control cycle, so repeated read failures there back off for at most **2 seconds** instead of growing to the general 10 s–5 min schedule used for display-only services. A meter that answered again is therefore observed by the next control cycles rather than after a multi-minute quarantine. The value still has to pass every validity rule below; this only bounds how long the controller can stay blind to a recovered meter.
@@ -40,7 +93,7 @@ GRID_EXPECTED_SERVICE = "com.victronenergy.grid.YOUR_METER"
 GRID_EXPECTED_PHASES = 2
 ```
 
-Use the actual well-known `ServiceName` from the system's grid input descriptor, not its temporary unique bus owner such as `:1.42`. Confirm the meter identity and physical phase configuration while readings are healthy. `GRID_EXPECTED_PHASES` supports 1 or 2; its default 0 learns the initial layout. The default empty service name learns the initial source. These options validate input identity and topology; they do not change power limits, control coefficients or ESS modes.
+Use the actual well-known `ServiceName` from the system's grid input descriptor, not its temporary unique bus owner such as `:1.42`. Confirm the meter identity and physical phase configuration while readings are healthy, including that each phase's voltage input references that phase's own conductor; see [phase reference wiring](#phase-reference-wiring). `GRID_EXPECTED_PHASES` supports 1 or 2; its default 0 learns the initial layout. The default empty service name learns the initial source. These options validate input identity and topology; they do not change power limits, control coefficients or ESS modes.
 
 Changing a configured meter or reducing the site's established phase layout requires an intentional configuration/restart operation after checking the new physical setup. This follow-up does not deploy configuration automatically.
 

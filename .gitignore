@@ -103,3 +103,4 @@ bandit-results.sarif
 crash-*
 timeout-*
 oom-*
+AGENTS.md
