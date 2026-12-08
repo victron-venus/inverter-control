@@ -165,62 +165,78 @@ def current_file_valid(value, base):
     )
 
 
+def header_valid(value):
+    """Require the exact top-level identity, clock, and sender fields."""
+    return (
+        type(value) is dict
+        and set(value) == TOP
+        and value["phase"] == "writer_provenance"
+        and value["schema"] == SCHEMA
+        and value["clock"] == "monotonic"
+        and finite(value["observed_at"])
+        and positive_int(value["pid"])
+        and positive_int(value["loop_native_tid"])
+        and text(value["sender"], 128)
+        and (
+            value["sender"] is None
+            or re.fullmatch(r":\d+\.\d+", value["sender"], re.ASCII) is not None
+        )
+        and type(value["send_returned"]) is bool
+        and type(value["modules_truncated"]) is bool
+    )
+
+
+def send_valid(send):
+    """Require the exact underlying send descriptor."""
+    return (
+        type(send) is dict
+        and set(send) == {"module", "qualname", "bound_callable_type", "code"}
+        and text(send["module"], 256)
+        and text(send["qualname"], 256)
+        and descriptor(send["bound_callable_type"])
+        and code(send["code"])
+    )
+
+
+def roles_valid(value):
+    """Require consistent bus, writer, and future role records."""
+    if not all(
+        role(
+            value[name],
+            empty_allowed=name == "future" and not value["send_returned"],
+        )
+        for name in ("bus", "writer", "future")
+    ):
+        return False
+    return bool(value["send_returned"] or not value["future"]["mro"])
+
+
+def modules_valid(value, send):
+    """Require the exact bounded module list derived from the role records."""
+    modules = [send["module"]] if send["module"] else []
+    for name in ("bus", "writer", "future"):
+        for item in value[name]["mro"]:
+            if item["module"] and item["module"] not in modules:
+                modules.append(item["module"])
+    rows = value["modules"]
+    return (
+        type(rows) is list
+        and len(rows) <= 8
+        and all(module(item) for item in rows)
+        and [item["module"] for item in rows] == modules[:8]
+        and value["modules_truncated"] == (len(modules) > 8)
+        and sum(item.get("bytes", 0) for item in rows) <= 8 * 1024 * 1024
+        and len(repr(value).encode("utf-8")) <= PAYLOAD_LIMIT
+    )
+
+
 def validate_provenance(value):
     """Return an exact record or None. Never call a disk hash loaded-code proof."""
     try:
-        if (
-            type(value) is not dict
-            or set(value) != TOP
-            or value["phase"] != "writer_provenance"
-            or value["schema"] != SCHEMA
-            or value["clock"] != "monotonic"
-            or not finite(value["observed_at"])
-            or not positive_int(value["pid"])
-            or not positive_int(value["loop_native_tid"])
-            or not text(value["sender"], 128)
-            or (
-                value["sender"] is not None
-                and re.fullmatch(r":\d+\.\d+", value["sender"], re.ASCII) is None
-            )
-            or type(value["send_returned"]) is not bool
-            or type(value["modules_truncated"]) is not bool
-        ):
+        if not header_valid(value):
             return None
         send = value["underlying_send"]
-        if (
-            type(send) is not dict
-            or set(send) != {"module", "qualname", "bound_callable_type", "code"}
-            or not text(send["module"], 256)
-            or not text(send["qualname"], 256)
-            or not descriptor(send["bound_callable_type"])
-            or not code(send["code"])
-        ):
-            return None
-        if not all(
-            role(
-                value[name],
-                empty_allowed=name == "future" and not value["send_returned"],
-            )
-            for name in ("bus", "writer", "future")
-        ):
-            return None
-        if not value["send_returned"] and value["future"]["mro"]:
-            return None
-        modules = [send["module"]] if send["module"] else []
-        for name in ("bus", "writer", "future"):
-            for item in value[name]["mro"]:
-                if item["module"] and item["module"] not in modules:
-                    modules.append(item["module"])
-        rows = value["modules"]
-        if (
-            type(rows) is not list
-            or len(rows) > 8
-            or not all(module(item) for item in rows)
-            or [item["module"] for item in rows] != modules[:8]
-            or value["modules_truncated"] != (len(modules) > 8)
-            or sum(item.get("bytes", 0) for item in rows) > 8 * 1024 * 1024
-            or len(repr(value).encode("utf-8")) > PAYLOAD_LIMIT
-        ):
+        if not send_valid(send) or not roles_valid(value) or not modules_valid(value, send):
             return None
         return value
     except (TypeError, ValueError, OverflowError, RecursionError):
