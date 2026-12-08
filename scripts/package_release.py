@@ -61,16 +61,18 @@ def snapshot(root: Path, destination: Path) -> list[str]:
 
 def archive(snapshot_root: Path, names: list[str], output: Path, project: str) -> None:
     """Write a deterministic native/source archive preserving executable bits."""
-    with output.open("wb") as destination:
-        with gzip.GzipFile(filename="", mode="wb", fileobj=destination, mtime=0) as compressed:
-            with tarfile.open(fileobj=compressed, mode="w") as package:
-                for name in names:
-                    source = snapshot_root / name
-                    content = source.read_bytes()
-                    entry = tarfile.TarInfo(f"{project}/{name}")
-                    entry.size = len(content)
-                    entry.mode = 0o755 if source.stat().st_mode & 0o111 else 0o644
-                    package.addfile(entry, io.BytesIO(content))
+    with (
+        output.open("wb") as destination,
+        gzip.GzipFile(filename="", mode="wb", fileobj=destination, mtime=0) as compressed,
+        tarfile.open(fileobj=compressed, mode="w") as package,
+    ):
+        for name in names:
+            source = snapshot_root / name
+            content = source.read_bytes()
+            entry = tarfile.TarInfo(f"{project}/{name}")
+            entry.size = len(content)
+            entry.mode = 0o755 if source.stat().st_mode & 0o111 else 0o644
+            package.addfile(entry, io.BytesIO(content))
 
 
 def build_python_distribution(root: Path, source: Path, output: Path) -> None:

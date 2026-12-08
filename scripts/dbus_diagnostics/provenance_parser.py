@@ -89,27 +89,39 @@ def code(value):
         and value["status"] == "captured_python_code"
         and value["format"] == "python-marshal-v4-sha256"
         and type(value["python"]) is str
-        and re.fullmatch(r"[0-9]{1,2}\.[0-9]{1,2}", value["python"]) is not None
+        and re.fullmatch(r"\d{1,2}\.\d{1,2}", value["python"], re.ASCII) is not None
         and digest(value["sha256"])
     )
 
 
 def module(value):
     base = {"module", "file", "spec_origin", "status"}
-    if (
-        type(value) is not dict
-        or not base.issubset(value)
-        or not text(value["module"], 256, False)
-        or not text(value["file"], 512)
-        or not text(value["spec_origin"], 512)
-    ):
+    if not module_fields_valid(value, base):
         return False
-    status = value["status"]
-    allowed = value["module"] in {
+    return module_status_valid(value, base)
+
+
+def module_fields_valid(value, base):
+    return (
+        type(value) is dict
+        and base.issubset(value)
+        and text(value["module"], 256, False)
+        and text(value["file"], 512)
+        and text(value["spec_origin"], 512)
+    )
+
+
+def module_allowed(value):
+    return value["module"] in {
         "builtins",
         "_asyncio",
         "inverter_control.dbus_native",
     } or value["module"].startswith(("dbus_fast.", "asyncio."))
+
+
+def module_status_valid(value, base):
+    status = value["status"]
+    allowed = module_allowed(value)
     if status == "module_not_allowlisted":
         return (
             not allowed
@@ -129,13 +141,21 @@ def module(value):
     }:
         return set(value) == base
     if status == "file_unavailable":
-        return (
-            set(value) == base | {"error_type"}
-            and text(value["error_type"], 256, False)
-            and re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", value["error_type"]) is not None
-        )
+        return file_unavailable_valid(value, base)
+    return current_file_valid(value, base)
+
+
+def file_unavailable_valid(value, base):
     return (
-        status == "current_file_hashed"
+        set(value) == base | {"error_type"}
+        and text(value["error_type"], 256, False)
+        and re.fullmatch(r"[A-Za-z_]\w*", value["error_type"], re.ASCII) is not None
+    )
+
+
+def current_file_valid(value, base):
+    return (
+        value["status"] == "current_file_hashed"
         and set(value) == base | {"bytes", "current_file_sha256", "loaded_bytes_verified"}
         and type(value["file"]) is str
         and type(value["bytes"]) is int
@@ -160,7 +180,7 @@ def validate_provenance(value):
             or not text(value["sender"], 128)
             or (
                 value["sender"] is not None
-                and re.fullmatch(r":[0-9]+\.[0-9]+", value["sender"]) is None
+                and re.fullmatch(r":\d+\.\d+", value["sender"], re.ASCII) is None
             )
             or type(value["send_returned"]) is not bool
             or type(value["modules_truncated"]) is not bool
@@ -228,6 +248,5 @@ def parse_provenance(line):
         ValueError,
         OverflowError,
         RecursionError,
-        UnicodeError,
     ):
         return None

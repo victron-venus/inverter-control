@@ -181,12 +181,7 @@ class VUESensorDBusClient:
             for service, retry in self._retry_state.items()
             if service in active_services
         }
-        now = time.monotonic()
-        due = {
-            key: service
-            for key, service in self._vue_services.items()
-            if service not in self._retry_state or now >= self._retry_state[service][0]
-        }
+        due = self._due_services(time.monotonic())
         if not due:
             return
 
@@ -197,19 +192,39 @@ class VUESensorDBusClient:
             }
             for future in as_completed(futures):
                 key, value, deadline = future.result()
-                service = futures[future]
-                completed_at = time.monotonic()
-                if value is not None and completed_at < deadline:
-                    vue_sensors[key] = value
-                    if self._retry_state.pop(service, None) is not None:
-                        logger.info("VUE sensor %s recovered; resuming normal polling", key)
-                else:
-                    previous = self._retry_state.get(service)
-                    delay = (
-                        VUE_RETRY_INITIAL_SECONDS
-                        if previous is None
-                        else min(previous[1] * 2, VUE_RETRY_MAX_SECONDS)
-                    )
-                    self._retry_state[service] = (completed_at + delay, delay)
-                    if previous is None:
-                        logger.warning("VUE sensor %s unavailable; backing off retries", key)
+                self._record_read(
+                    vue_sensors, key, futures[future], value, deadline, time.monotonic()
+                )
+
+    def _due_services(self, now: float) -> dict[str, str]:
+        """Select channels whose normal poll or retry backoff has elapsed."""
+        return {
+            key: service
+            for key, service in self._vue_services.items()
+            if service not in self._retry_state or now >= self._retry_state[service][0]
+        }
+
+    def _record_read(
+        self,
+        vue_sensors: dict[str, Any],
+        key: str,
+        service: str,
+        value: float | None,
+        deadline: float,
+        completed_at: float,
+    ) -> None:
+        """Publish a fresh value or extend that service's retry backoff."""
+        if value is not None and completed_at < deadline:
+            vue_sensors[key] = value
+            if self._retry_state.pop(service, None) is not None:
+                logger.info("VUE sensor %s recovered; resuming normal polling", key)
+            return
+        previous = self._retry_state.get(service)
+        delay = (
+            VUE_RETRY_INITIAL_SECONDS
+            if previous is None
+            else min(previous[1] * 2, VUE_RETRY_MAX_SECONDS)
+        )
+        self._retry_state[service] = (completed_at + delay, delay)
+        if previous is None:
+            logger.warning("VUE sensor %s unavailable; backing off retries", key)
