@@ -59,7 +59,7 @@ def current_producer(source_sha: str) -> dict[str, object] | None:
     if os.environ.get("GITHUB_ACTIONS") != "true":
         return None
     values = [os.environ.get(name, "") for name in ("GITHUB_RUN_ID", "GITHUB_RUN_ATTEMPT")]
-    if any(not re.fullmatch(r"[1-9][0-9]*", value) for value in values):
+    if any(not re.fullmatch(r"[1-9]\d*", value, re.ASCII) for value in values):
         raise ValueError("Missing or invalid Actions package producer identity")
     return producer_identity(
         os.environ.get("GITHUB_REPOSITORY", ""), int(values[0]), int(values[1]), source_sha

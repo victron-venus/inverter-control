@@ -105,10 +105,16 @@ def unstage(destdir: str) -> None:
         isinstance(name, str) and allowed_name(name) for name in names
     ):
         raise ValueError("Invalid staged installation manifest")
-    for name in names:
-        reject_links(package / name)
-    for name in names:
-        (package / name).unlink(missing_ok=True)
+    # Resolve removals from the staged tree itself; manifest text only selects
+    # entries whose validated relative names match, never constructs a path.
+    wanted = set(names)
+    targets = [
+        entry for entry in package.rglob("*") if entry.relative_to(package).as_posix() in wanted
+    ]
+    for entry in targets:
+        reject_links(entry)
+    for entry in targets:
+        entry.unlink(missing_ok=True)
     manifest.unlink()
     for directory in sorted(package.rglob("*"), reverse=True):
         if directory.is_dir() and not directory.is_symlink():
