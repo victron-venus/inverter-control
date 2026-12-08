@@ -193,53 +193,69 @@ class CreateReadback:
             require(isinstance(values, list) and len(values) <= 100, "Invalid create inventory page")
             values = cast(list[object], values)
             for value in values:
-                require(isinstance(value, dict), "Invalid create inventory record")
-                value = cast(JSONObject, value)
-                identity = positive(value.get("id"), "inventory ID")
-                require(identity not in seen, "Duplicate create inventory ID")
-                seen.add(identity)
-                records.append(value)
-            links = [line.split(b":", 1)[1].strip() for line in header.splitlines()
-                     if line.lower().startswith(b"link:")]
-            require(len(links) <= 1, "Duplicate pagination header")
-            next_pages = []
-            if links:
-                for link in links[0].decode("ascii").split(","):
-                    match = re.fullmatch(r'\s*<([^<>]+)>;\s*rel="(next|prev|first|last)"\s*', link)
-                    require(match is not None, "Invalid create pagination link")
-                    if match and match[2] == "next":
-                        target = urlsplit(match[1])
-                        require(target.scheme == "https" and target.netloc == "api.github.com"
-                                and not target.fragment
-                                and parse_qs(target.query, strict_parsing=True, keep_blank_values=True)
-                                == {"per_page": ["100"], "page": [str(page + 1)]},
-                                "Unexpected create pagination target")
-                        if target.path != f"/repos/{self.repo}/{path}":
-                            numeric = re.fullmatch(
-                                r"/repositories/([1-9][0-9]*)/" + re.escape(path), target.path
-                            )
-                            require(numeric is not None, "Unexpected create pagination path")
-                            if self.repository_id is None:
-                                info = self.json("")
-                                require(isinstance(info, dict), "Invalid readback repository metadata")
-                                info = cast(JSONObject, info)
-                                name, identity = info.get("full_name"), info.get("id")
-                                require(isinstance(name, str) and bool(REPO_RE.fullmatch(name))
-                                        and name.casefold() == self.repo.casefold()
-                                        and type(identity) is int and identity > 0,
-                                        "Create readback repository identity changed")
-                                self.repository_id = cast(int, identity)
-                            require(numeric is not None and int(numeric[1]) == self.repository_id,
-                                    "Create pagination repository ID changed")
-                        next_pages.append(page + 1)
+                self._append_page_record(records, seen, value)
+            next_pages = self._next_pages(path, header, page)
             require(len(next_pages) <= 1, "Duplicate next-page link")
-            if not next_pages:
-                if len(values) < 100:
-                    return records
-                # A full page without Link is not proof of EOF. Probe the next
-                # explicit page within the same request/time/byte limits.
+            # A full page without Link is not proof of EOF. Probe the next
+            # explicit page within the same request/time/byte limits.
+            if not next_pages and len(values) < 100:
+                return records
             require(bool(values), "Empty create inventory page has a successor")
             page += 1
+
+    @staticmethod
+    def _append_page_record(
+        records: list[JSONObject], seen: set[int], value: object
+    ) -> None:
+        require(isinstance(value, dict), "Invalid create inventory record")
+        value = cast(JSONObject, value)
+        identity = positive(value.get("id"), "inventory ID")
+        require(identity not in seen, "Duplicate create inventory ID")
+        seen.add(identity)
+        records.append(value)
+
+    def _next_pages(self, path: str, header: bytes, page: int) -> list[int]:
+        links = [line.split(b":", 1)[1].strip() for line in header.splitlines()
+                 if line.lower().startswith(b"link:")]
+        require(len(links) <= 1, "Duplicate pagination header")
+        next_pages = []
+        if links:
+            for link in links[0].decode("ascii").split(","):
+                match = re.fullmatch(r'\s*<([^<>]+)>;\s*rel="(next|prev|first|last)"\s*', link)
+                require(match is not None, "Invalid create pagination link")
+                if match and match[2] == "next":
+                    self._validate_next_target(path, match[1], page)
+                    next_pages.append(page + 1)
+        return next_pages
+
+    def _validate_next_target(self, path: str, link: str, page: int) -> None:
+        target = urlsplit(link)
+        require(target.scheme == "https" and target.netloc == "api.github.com"
+                and not target.fragment
+                and parse_qs(target.query, strict_parsing=True, keep_blank_values=True)
+                == {"per_page": ["100"], "page": [str(page + 1)]},
+                "Unexpected create pagination target")
+        if target.path == f"/repos/{self.repo}/{path}":
+            return
+        numeric = re.fullmatch(
+            r"/repositories/([1-9][0-9]*)/" + re.escape(path), target.path
+        )
+        require(numeric is not None, "Unexpected create pagination path")
+        if self.repository_id is None:
+            self.repository_id = self._read_repository_id()
+        require(numeric is not None and int(numeric[1]) == self.repository_id,
+                "Create pagination repository ID changed")
+
+    def _read_repository_id(self) -> int:
+        info = self.json("")
+        require(isinstance(info, dict), "Invalid readback repository metadata")
+        info = cast(JSONObject, info)
+        name, identity = info.get("full_name"), info.get("id")
+        require(isinstance(name, str) and bool(REPO_RE.fullmatch(name))
+                and name.casefold() == self.repo.casefold()
+                and type(identity) is int and identity > 0,
+                "Create readback repository identity changed")
+        return cast(int, identity)
 
 
 def require(condition: object, message: str) -> None:
@@ -426,15 +442,30 @@ class GitHub:
                 command, input=json_bytes(body), capture_output=True, check=False, timeout=120,
             )
         except subprocess.TimeoutExpired as error:
-            if (self._denied_partial_read(error.stdout or b"", error.stderr or b"")
-                    or re.match(rb"HTTP/(?:1\.[01]|2(?:\.0)?) 4\d\d(?:\s|$)", error.stdout or b"")):
-                raise GitHubError("Release create timed out with a denial") from error
-            raise AmbiguousCreate("Release create response timed out") from error
-        denied = (self._denied_partial_read(result.stdout or b"", result.stderr or b"")
-                  or bool(re.match(rb"HTTP/(?:1\.[01]|2(?:\.0)?) 4\d\d(?:\s|$)", result.stdout or b"")))
-        decode_failure = result.returncode == 1 and bool(re.search(
+            raise self._create_timeout_error(error) from error
+        denied = self._create_denied(result)
+        transport = self._transient_read_failure(result) or self._create_decode_failure(result)
+        raw = self._create_response(result, denied, transport)
+        return self._parse_create_response(raw)
+
+    def _create_timeout_error(self, error: subprocess.TimeoutExpired) -> ReleaseError:
+        if (self._denied_partial_read(error.stdout or b"", error.stderr or b"")
+                or re.match(rb"HTTP/(?:1\.[01]|2(?:\.0)?) 4\d\d(?:\s|$)", error.stdout or b"")):
+            return GitHubError("Release create timed out with a denial")
+        return AmbiguousCreate("Release create response timed out")
+
+    def _create_denied(self, result: subprocess.CompletedProcess[bytes]) -> bool:
+        return (self._denied_partial_read(result.stdout or b"", result.stderr or b"")
+                or bool(re.match(rb"HTTP/(?:1\.[01]|2(?:\.0)?) 4\d\d(?:\s|$)", result.stdout or b"")))
+
+    @staticmethod
+    def _create_decode_failure(result: subprocess.CompletedProcess[bytes]) -> bool:
+        return result.returncode == 1 and bool(re.search(
             rb"(?:^|:\s*)unexpected end of JSON input\s*$", result.stderr or b""))
-        transport = self._transient_read_failure(result) or decode_failure
+
+    def _create_response(
+        self, result: subprocess.CompletedProcess[bytes], denied: bool, transport: bool
+    ) -> bytes:
         try:
             status, raw = github_http_response(result.stdout or b"")
         except GitHubError as error:
@@ -447,6 +478,10 @@ class GitHub:
                 200 <= status < 300 and transport):
             raise AmbiguousCreate(f"Release create outcome is ambiguous (HTTP {status})")
         require(result.returncode == 0 and status == 201, "Unexpected release create outcome")
+        return raw
+
+    @staticmethod
+    def _parse_create_response(raw: bytes) -> JSONObject:
         try:
             release = parse_json(raw, "release create")
         except ReleaseError as error:
@@ -491,21 +526,9 @@ class GitHub:
             b"\n\n"
         )
         require(bool(separator), "Publication token permission headers are missing")
-        scopes: set[str] = set()
-        for line in headers.decode("utf-8", errors="replace").splitlines():
-            key, colon, value = line.partition(":")
-            if colon and key.lower() == "x-oauth-scopes":
-                scopes.update(item.strip() for item in value.split(","))
+        scopes = self._oauth_scopes(headers)
         repository = parse_json(body, "publication repository permission probe")
-        require(
-            isinstance(repository, dict)
-            and isinstance(repository.get("full_name"), str)
-            and repository["full_name"].lower() == self.repo.lower()
-            and isinstance(repository.get("private"), bool)
-            and isinstance(repository.get("permissions"), dict)
-            and repository["permissions"].get("push") is True,
-            "Publication token cannot write the expected repository",
-        )
+        self._require_repository_permissions(repository)
         repository = cast(JSONObject, repository)
         require(
             "workflow" in scopes
@@ -516,6 +539,26 @@ class GitHub:
             "Publication token requires verified workflow and repo/public_repo OAuth scopes",
         )
         self.workflow_scope_verified = True
+
+    @staticmethod
+    def _oauth_scopes(headers: bytes) -> set[str]:
+        scopes: set[str] = set()
+        for line in headers.decode("utf-8", errors="replace").splitlines():
+            key, colon, value = line.partition(":")
+            if colon and key.lower() == "x-oauth-scopes":
+                scopes.update(item.strip() for item in value.split(","))
+        return scopes
+
+    def _require_repository_permissions(self, repository: object) -> None:
+        require(
+            isinstance(repository, dict)
+            and isinstance(repository.get("full_name"), str)
+            and repository["full_name"].lower() == self.repo.lower()
+            and isinstance(repository.get("private"), bool)
+            and isinstance(repository.get("permissions"), dict)
+            and repository["permissions"].get("push") is True,
+            "Publication token cannot write the expected repository",
+        )
 
     @staticmethod
     def response(
