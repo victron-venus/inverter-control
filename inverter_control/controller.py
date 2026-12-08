@@ -821,48 +821,57 @@ class InverterController:
                 self._reset_submeter_trim("changed_before_write")
                 self.metrics.record_cycle(cycle_started, self.loop_interval)
                 return None
-            # Limits can change after calculation. Share their setter's
-            # lock so no automatic write escapes the currently active range.
-            bounded_setpoint = max(self.power_limit_min, min(self.power_limit_max, setpoint))
-            if bounded_setpoint != setpoint:
-                self._reset_submeter_trim("power_limits_changed")
-                setpoint = bounded_setpoint
+            setpoint = self._clamp_write_setpoint(setpoint)
             if automatic:
-                # Re-read the bounded-age cache under the flag/write lock: a
-                # measurement or any governing mode may change after calculation.
-                safe_setpoint, safety_flags = guard_unknown_ev_power(
-                    setpoint,
-                    self.get_control_flag("do_not_supply_charger"),
-                    self._read_ev_site_power(),
-                    self.power_limit_max,
-                    only_charging=self.get_control_flag("only_charging"),
-                    no_feed=self.get_control_flag("no_feed"),
-                )
-                if safe_setpoint != setpoint:
-                    self._reset_submeter_trim("ev_site_power_unknown")
-                    setpoint = safe_setpoint
-                # Replace calculation-time availability diagnostics with the
-                # write-time state, including recovery or a mode being disabled.
-                for diagnostic in (
-                    "[NoEV:site-unknown]",
-                    "[NoEV:limits-conflict]",
-                    "[NoEV:exclusion-unavailable]",
-                ):
-                    flags = flags.replace(diagnostic + " ", "").replace(diagnostic, "")
-                flags += safety_flags
-                setpoint, flags = self._guard_forced_charge(setpoint, flags)
+                setpoint, flags = self._revalidate_automatic_setpoint(setpoint, flags)
             if self.dry_run:
                 flags = f"{C.MAGENTA}[DRY]{C.RESET}" + flags
-                write_ok = self._watchdog.write_control_setpoint(
-                    setpoint, generation, dry_run=True, on_accept=accept_control_setpoint
-                )
-            else:
-                write_started = time.perf_counter()
-                write_ok = self._watchdog.write_control_setpoint(
-                    setpoint, generation, on_accept=accept_control_setpoint
-                )
-                self.metrics.record_write((time.perf_counter() - write_started) * 1000.0, write_ok)
+            write_ok = self._write_setpoint_locked(setpoint, generation, accept_control_setpoint)
         return setpoint, flags, write_ok
+
+    def _clamp_write_setpoint(self, setpoint):
+        """Bound the setpoint under the limits setter's lock before writing."""
+        bounded_setpoint = max(self.power_limit_min, min(self.power_limit_max, setpoint))
+        if bounded_setpoint != setpoint:
+            self._reset_submeter_trim("power_limits_changed")
+            return bounded_setpoint
+        return setpoint
+
+    def _revalidate_automatic_setpoint(self, setpoint, flags):
+        """Re-read EV and mode state under the flag/write lock before writing."""
+        # A measurement or any governing mode may change after calculation.
+        safe_setpoint, safety_flags = guard_unknown_ev_power(
+            setpoint,
+            self.get_control_flag("do_not_supply_charger"),
+            self._read_ev_site_power(),
+            self.power_limit_max,
+            only_charging=self.get_control_flag("only_charging"),
+            no_feed=self.get_control_flag("no_feed"),
+        )
+        if safe_setpoint != setpoint:
+            self._reset_submeter_trim("ev_site_power_unknown")
+            setpoint = safe_setpoint
+        # Replace calculation-time availability diagnostics with the
+        # write-time state, including recovery or a mode being disabled.
+        for diagnostic in (
+            "[NoEV:site-unknown]",
+            "[NoEV:limits-conflict]",
+            "[NoEV:exclusion-unavailable]",
+        ):
+            flags = flags.replace(diagnostic + " ", "").replace(diagnostic, "")
+        flags += safety_flags
+        return self._guard_forced_charge(setpoint, flags)
+
+    def _write_setpoint_locked(self, setpoint, generation, on_accept):
+        """Write one setpoint while the caller holds the watchdog lock."""
+        if self.dry_run:
+            return self._watchdog.write_control_setpoint(
+                setpoint, generation, dry_run=True, on_accept=on_accept
+            )
+        write_started = time.perf_counter()
+        write_ok = self._watchdog.write_control_setpoint(setpoint, generation, on_accept=on_accept)
+        self.metrics.record_write((time.perf_counter() - write_started) * 1000.0, write_ok)
+        return write_ok
 
     def _guard_forced_charge(self, setpoint: int, flags: str) -> tuple[int, str]:
         """Check the current mode and tariff under the hardware-write lock."""

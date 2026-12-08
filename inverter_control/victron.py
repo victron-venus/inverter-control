@@ -800,11 +800,7 @@ class VictronDBus:
         Returns False for senders outside these groups so the caller ignores
         them; True means routed — even for unparseable payloads, which still
         prove the sender's match rules are alive."""
-        if service is None or (
-            service not in self._mppt_services
-            and service not in self._pv_inverter_services
-            and service not in self._acload_services
-        ):
+        if service is None or not self._known_group_service(service):
             return False
         if service in self._acload_services and path == ACLOAD_NAME_PATH:
             self._acload_names[service] = raw.strip()
@@ -813,34 +809,50 @@ class VictronDBus:
             val = float(raw)
         except (TypeError, ValueError):
             return True  # NULL variant etc.; next event carries a real value
-        now = time.time()
         if service in self._mppt_services and path in MPPT_SIGNAL_PATHS:
-            slot = self._cached_mppt_data.setdefault(
-                f"mppt{self._mppt_services.index(service)}", {"w": 0.0, "a": 0.0}
-            )
-            slot[MPPT_SIGNAL_PATHS[path]] = val
-            self._last_mppt_time = now
+            self._apply_mppt_value(service, path, val)
         elif service in self._pv_inverter_services and path in PV_SIGNAL_PATHS:
-            idx = self._pv_inverter_services.index(service)
-            powers = list(self._cached_pv_powers)
-            while len(powers) <= idx:
-                powers.append(0.0)
-            powers[idx] = val
-            self._cached_pv_powers = powers[: len(self._pv_inverter_services)]
-            self._last_pv_time = now
+            self._apply_pv_value(service, val)
         elif service in self._acload_services and path == AC_POWER_PATH:
-            if isinstance(raw, bool) or not math.isfinite(val):
-                return True
-            with self._acload_lock:
-                self._acload_signal_generation[service] = (
-                    self._acload_signal_generation.get(service, 0) + 1
-                )
-                self._acload_powers_by_service[service] = val
-                self._acload_retry_state.pop(service, None)
-                self._last_acload_time = now
+            self._apply_acload_value(service, raw, val)
         else:
             return False  # subscribed sender, but a path we don't track
         return True
+
+    def _known_group_service(self, service: str) -> bool:
+        """Whether a sender belongs to one of the polled MPPT/PV/acload groups."""
+        return (
+            service in self._mppt_services
+            or service in self._pv_inverter_services
+            or service in self._acload_services
+        )
+
+    def _apply_mppt_value(self, service: str, path: str, val: float) -> None:
+        slot = self._cached_mppt_data.setdefault(
+            f"mppt{self._mppt_services.index(service)}", {"w": 0.0, "a": 0.0}
+        )
+        slot[MPPT_SIGNAL_PATHS[path]] = val
+        self._last_mppt_time = time.time()
+
+    def _apply_pv_value(self, service: str, val: float) -> None:
+        idx = self._pv_inverter_services.index(service)
+        powers = list(self._cached_pv_powers)
+        while len(powers) <= idx:
+            powers.append(0.0)
+        powers[idx] = val
+        self._cached_pv_powers = powers[: len(self._pv_inverter_services)]
+        self._last_pv_time = time.time()
+
+    def _apply_acload_value(self, service: str, raw, val: float) -> None:
+        if isinstance(raw, bool) or not math.isfinite(val):
+            return
+        with self._acload_lock:
+            self._acload_signal_generation[service] = (
+                self._acload_signal_generation.get(service, 0) + 1
+            )
+            self._acload_powers_by_service[service] = val
+            self._acload_retry_state.pop(service, None)
+            self._last_acload_time = time.time()
 
     def _compose_acload_powers(self) -> dict[str, float]:
         """Named {CustomName: power} view of the per-service acload caches."""
@@ -1540,7 +1552,13 @@ class VictronDBus:
         The independently timestamped grid-backup reader is not throttled here.
         """
         services = tuple(self._acload_services)
-        active_services = set(services)
+        self._prune_acload_caches(set(services))
+        for service in services:
+            self._poll_acload_service(service)
+        self._last_acload_time = time.time()
+
+    def _prune_acload_caches(self, active_services: set[str]) -> None:
+        """Drop cache entries for services that are no longer subscribed."""
         with self._acload_lock:
             for cache in (
                 self._acload_retry_state,
@@ -1551,36 +1569,36 @@ class VictronDBus:
                     if service not in active_services:
                         cache.pop(service, None)
 
-        for service in services:
-            with self._acload_lock:
-                previous = self._acload_retry_state.get(service)
-                if previous is not None and time.monotonic() < previous[0]:
-                    continue
-                generation = self._acload_signal_generation.get(service, 0)
-            name = self._dbus_get(service, ACLOAD_NAME_PATH)
-            if name:
-                self._acload_names[service] = name.strip()
-            raw = self._dbus_get(service, AC_POWER_PATH)
-            try:
-                value = float(raw) if not isinstance(raw, bool) else math.nan
-            except (TypeError, ValueError, OverflowError):
-                value = math.nan
-            with self._acload_lock:
-                # A newer valid signal wins over an in-flight poll's late reply.
-                if generation != self._acload_signal_generation.get(service, 0):
-                    continue
-                if math.isfinite(value):
-                    self._acload_powers_by_service[service] = value
-                    self._acload_retry_state.pop(service, None)
-                else:
-                    self._acload_powers_by_service[service] = 0.0
-                    delay = (
-                        VUE_RETRY_INITIAL_SECONDS
-                        if previous is None
-                        else min(previous[1] * 2, VUE_RETRY_MAX_SECONDS)
-                    )
-                    self._acload_retry_state[service] = (time.monotonic() + delay, delay)
-        self._last_acload_time = time.time()
+    def _poll_acload_service(self, service: str) -> None:
+        """Probe one Vue channel unless its failed-poll backoff is active."""
+        with self._acload_lock:
+            previous = self._acload_retry_state.get(service)
+            if previous is not None and time.monotonic() < previous[0]:
+                return
+            generation = self._acload_signal_generation.get(service, 0)
+        name = self._dbus_get(service, ACLOAD_NAME_PATH)
+        if name:
+            self._acload_names[service] = name.strip()
+        raw = self._dbus_get(service, AC_POWER_PATH)
+        try:
+            value = float(raw) if not isinstance(raw, bool) else math.nan
+        except (TypeError, ValueError, OverflowError):
+            value = math.nan
+        with self._acload_lock:
+            # A newer valid signal wins over an in-flight poll's late reply.
+            if generation != self._acload_signal_generation.get(service, 0):
+                return
+            if math.isfinite(value):
+                self._acload_powers_by_service[service] = value
+                self._acload_retry_state.pop(service, None)
+                return
+            self._acload_powers_by_service[service] = 0.0
+            delay = (
+                VUE_RETRY_INITIAL_SECONDS
+                if previous is None
+                else min(previous[1] * 2, VUE_RETRY_MAX_SECONDS)
+            )
+            self._acload_retry_state[service] = (time.monotonic() + delay, delay)
 
     def _query_battery_chain_socs(self) -> list[float | None]:
         """Query all battery chain services for SoC (shared by poll and fallback).
@@ -2603,6 +2621,18 @@ class VictronDBus:
         except (TypeError, ValueError, OverflowError):
             return None
 
+    def _read_battery_status_fields(self, service: str) -> tuple[object, object, object]:
+        """Read completeness and sample-age metadata, preferring one Info tree."""
+        fields = ("/DataComplete", "/LastMeasurementMonotonic", "/DataTimeout")
+        metadata = (
+            self._native.get_values(service, path="/Info") if self._native is not None else None
+        )
+        if metadata is None:
+            # Older producers may expose individual items without an Info tree.
+            return tuple(self._dbus_get_native_only(service, "/Info" + field) for field in fields)
+        # A working tree reports absent optional items without repeated errors.
+        return tuple(metadata.get(field) for field in fields)
+
     def _battery_source_status(self, service: str) -> dict:
         """Check upstream readiness; only upstream timestamps describe sample age."""
         status = {
@@ -2616,18 +2646,7 @@ class VictronDBus:
             or self._optional_float(self._dbus_get(service, CONNECTED_PATH)) != 1
         ):
             return status
-        metadata = (
-            self._native.get_values(service, path="/Info") if self._native is not None else None
-        )
-        fields = ("/DataComplete", "/LastMeasurementMonotonic", "/DataTimeout")
-        if metadata is None:
-            # Older producers may expose individual items without an Info tree.
-            complete_raw, sampled_raw, timeout_raw = (
-                self._dbus_get_native_only(service, "/Info" + field) for field in fields
-            )
-        else:
-            # A working tree reports absent optional items without repeated errors.
-            complete_raw, sampled_raw, timeout_raw = (metadata.get(field) for field in fields)
+        complete_raw, sampled_raw, timeout_raw = self._read_battery_status_fields(service)
         if complete_raw is not None:
             self._complete_battery_sources.add(service)
         if sampled_raw is not None or timeout_raw is not None:
