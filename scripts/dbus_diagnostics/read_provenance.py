@@ -42,6 +42,7 @@ REQUIRED = {
 }
 MAX_RUNTIME_FILES = 130  # 128 package entries plus main.py and version.
 DBUS_NATIVE_SOURCE = "inverter_control/dbus_native.py"
+BOOT_ID_RE = re.compile(r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}")
 SOURCE_NAME = re.compile(r"(?:version|main\.py|inverter_control/[a-z_][a-z0-9_]*\.py)")
 LOG_NAME = re.compile(r"(?:current|@[0-9a-f]{24}(?:\.[su])?)")
 
@@ -99,56 +100,64 @@ def read_regular(path, limit, *, tail=False, growing=False):
         os.close(fd)
 
 
-def validate_expectations(value):
-    if type(value) is not dict or set(value) != REQUIRED:
-        raise ValueError("Invalid expectation fields")
-    if (
-        not positive_int(value["pid"])
-        or (
-            value["sender"] is not None
-            and (
-                type(value["sender"]) is not str
-                or re.fullmatch(r":\d+\.\d+", value["sender"], re.ASCII) is None
-                or len(value["sender"]) > 128
-            )
-        )
-        or type(value["version"]) is not str
-        or re.fullmatch(r"[A-Za-z0-9.+-]{1,128}", value["version"]) is None
-    ):
-        raise ValueError("Invalid identity expectations")
-    for prefix in ("observed_monotonic", "logged_realtime"):
-        left, right = value[prefix + "_min"], value[prefix + "_max"]
-        if not finite(left) or not finite(right) or right < left:
-            raise ValueError("Invalid expected time window")
-    hashes = value["runtime_hashes"]
+def validate_expected_sender(sender):
+    return sender is None or (
+        type(sender) is str
+        and re.fullmatch(r":\d+\.\d+", sender, re.ASCII) is not None
+        and len(sender) <= 128
+    )
+
+
+def require_boot_id(boot, message):
+    if type(boot) is not str or BOOT_ID_RE.fullmatch(boot) is None:
+        raise ValueError(message)
+
+
+def validate_time_window(value, prefix):
+    left, right = value[prefix + "_min"], value[prefix + "_max"]
+    if not finite(left) or not finite(right) or right < left:
+        raise ValueError("Invalid expected time window")
+
+
+def validate_runtime_hashes(hashes):
+    required = {
+        "version",
+        "main.py",
+        DBUS_NATIVE_SOURCE,
+        "inverter_control/victron.py",
+    }
     if (
         type(hashes) is not dict
         or not 4 <= len(hashes) <= MAX_RUNTIME_FILES
-        or not {
-            "version",
-            "main.py",
-            DBUS_NATIVE_SOURCE,
-            "inverter_control/victron.py",
-        }.issubset(hashes)
+        or not required.issubset(hashes)
         or not all(
             type(name) is str and SOURCE_NAME.fullmatch(name) and digest(sha)
             for name, sha in hashes.items()
         )
     ):
         raise ValueError("Invalid runtime source expectations")
+
+
+def validate_expectations(value):
+    if type(value) is not dict or set(value) != REQUIRED:
+        raise ValueError("Invalid expectation fields")
+    if (
+        not positive_int(value["pid"])
+        or not validate_expected_sender(value["sender"])
+        or type(value["version"]) is not str
+        or re.fullmatch(r"[A-Za-z0-9.+-]{1,128}", value["version"]) is None
+    ):
+        raise ValueError("Invalid identity expectations")
+    for prefix in ("observed_monotonic", "logged_realtime"):
+        validate_time_window(value, prefix)
+    validate_runtime_hashes(value["runtime_hashes"])
     if not positive_int(value["process_start_ticks"]):
         raise ValueError("Invalid process start expectation")
-    if (
-        type(value["boot_id"]) is not str
-        or re.fullmatch(r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}", value["boot_id"]) is None
-    ):
-        raise ValueError("Invalid boot expectation")
+    require_boot_id(value["boot_id"], "Invalid boot expectation")
     return value
 
 
-def runtime_snapshot(root, proc_root, expected):
-    version, budget = None, 8 * 1024 * 1024
-    actual = {}
+def runtime_inventory(root):
     names = {"main.py", "version"}
     with os.scandir(root / "inverter_control") as entries:
         for index, entry in enumerate(entries):
@@ -156,9 +165,13 @@ def runtime_snapshot(root, proc_root, expected):
                 raise ValueError("Runtime directory entry limit exceeded")
             if entry.name.endswith(".py"):
                 names.add("inverter_control/" + entry.name)
-    if names != set(expected["runtime_hashes"]):
-        raise ValueError("Runtime file inventory mismatch")
-    for name, sha in sorted(expected["runtime_hashes"].items()):
+    return names
+
+
+def hash_runtime_sources(root, hashes):
+    version, budget = None, 8 * 1024 * 1024
+    actual = {}
+    for name, sha in sorted(hashes.items()):
         data, _ = read_regular(root / name, min(4 * 1024 * 1024, budget))
         budget -= len(data)
         actual[name] = hashlib.sha256(data).hexdigest()
@@ -168,18 +181,31 @@ def runtime_snapshot(root, proc_root, expected):
             if len(data) > 256:
                 raise ValueError("Runtime version exceeds limit")
             version = data.decode("ascii").strip()
-    if version != expected["version"]:
-        raise ValueError("Runtime version mismatch")
-    proc = read_proc(proc_root / str(expected["pid"]) / "stat", 4096)
+    return actual, version
+
+
+def read_process_start(proc_root, pid):
+    proc = read_proc(proc_root / str(pid) / "stat", 4096)
     tail = proc[proc.rfind(b")") + 2 :].split()
-    if proc.split(b" ", 1)[0] != str(expected["pid"]).encode() or len(tail) < 20:
+    if proc.split(b" ", 1)[0] != str(pid).encode() or len(tail) < 20:
         raise ValueError("Invalid process identity")
     start_ticks = int(tail[19])
-    if not positive_int(start_ticks) or start_ticks != expected["process_start_ticks"]:
+    if not positive_int(start_ticks):
+        raise ValueError("Process start identity mismatch")
+    return start_ticks
+
+
+def runtime_snapshot(root, proc_root, expected):
+    if runtime_inventory(root) != set(expected["runtime_hashes"]):
+        raise ValueError("Runtime file inventory mismatch")
+    actual, version = hash_runtime_sources(root, expected["runtime_hashes"])
+    if version != expected["version"]:
+        raise ValueError("Runtime version mismatch")
+    start_ticks = read_process_start(proc_root, expected["pid"])
+    if start_ticks != expected["process_start_ticks"]:
         raise ValueError("Process start identity mismatch")
     boot = read_proc(proc_root / "sys/kernel/random/boot_id", 64).decode("ascii").strip()
-    if re.fullmatch(r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}", boot) is None:
-        raise ValueError("Invalid current boot identity")
+    require_boot_id(boot, "Invalid current boot identity")
     if boot != expected["boot_id"]:
         raise ValueError("Boot identity mismatch")
     return {
@@ -286,6 +312,39 @@ def chronological_names(inventory):
     )
 
 
+def frame_segment(name, data, info, carry, origins, previous, positions):
+    """Frame one bounded segment; return its lines and updated carry state."""
+    parts = data.split(b"\n")
+    if carry:
+        contiguous = (
+            previous != "current"
+            and positions[name] == positions[previous] + 1
+            and info["tail_offset"] == 0
+            and not parts[0].startswith(b"@")
+        )
+        if contiguous and len(carry) + len(parts[0]) <= MAX_FRAMED_LINE:
+            parts[0] = carry + parts[0]
+            first_origins = origins + [name]
+        else:
+            first_origins = [name]
+        carry, origins = b"", []
+    else:
+        first_origins = [name]
+    lines = [(raw, first_origins if index == 0 else [name]) for index, raw in enumerate(parts[:-1])]
+    final = parts[-1]
+    # An unfinished current line stays unfinished; it never becomes evidence.
+    if (
+        name != "current"
+        and final
+        and len(final) <= MAX_FRAMED_LINE
+        and final.startswith(b"@")
+        and tai64n(final.decode("utf-8", errors="replace")) is not None
+    ):
+        carry = final
+        origins = first_origins if len(parts) == 1 else [name]
+    return lines, carry, origins
+
+
 def frame_segments(segments, ordered_names):
     """Assemble only an unterminated tail into its observed adjacent prefix.
 
@@ -298,74 +357,111 @@ def frame_segments(segments, ordered_names):
     for name, data, info in segments:
         if name not in positions or len(data) > 1024 * 1024:
             raise ValueError("Invalid bounded log segment")
-        parts = data.split(b"\n")
-        if carry:
-            contiguous = (
-                previous != "current"
-                and positions[name] == positions[previous] + 1
-                and info["tail_offset"] == 0
-                and not parts[0].startswith(b"@")
-            )
-            if contiguous and len(carry) + len(parts[0]) <= MAX_FRAMED_LINE:
-                parts[0] = carry + parts[0]
-                first_origins = origins + [name]
-            else:
-                first_origins = [name]
-            carry, origins = b"", []
-        else:
-            first_origins = [name]
-        for index, raw in enumerate(parts[:-1]):
-            lines.append((raw, first_origins if index == 0 else [name]))
-        final = parts[-1]
-        # An unfinished current line stays unfinished; it never becomes evidence.
-        if (
-            name != "current"
-            and final
-            and len(final) <= MAX_FRAMED_LINE
-            and final.startswith(b"@")
-            and tai64n(final.decode("utf-8", errors="replace")) is not None
-        ):
-            carry = final
-            origins = first_origins if len(parts) == 1 else [name]
+        framed, carry, origins = frame_segment(
+            name, data, info, carry, origins, previous, positions
+        )
+        lines.extend(framed)
         previous = name
     return lines
+
+
+def log_identity_changed(name, actual, expected):
+    """Compare stable identity fields, allowing only growth in the current log."""
+    if name == "current":
+        return actual[:2] != expected[:2] or actual[2] < expected[2]
+    return actual != expected
+
+
+def verify_log_inventory(root, before, segments):
+    after = log_inventory(root)
+    if set(after) != set(before):
+        raise ValueError("Log inventory changed during read")
+    for name, expected in before.items():
+        if log_identity_changed(name, after[name], expected):
+            raise ValueError("Log identity changed during read")
+    for name, _data, info in segments:
+        if after[name][2] < info["size_before"]:
+            raise ValueError("Log truncated after read")
 
 
 def read_log_lines(root):
     before = log_inventory(root)
     ordered = chronological_names(before)
-    chosen = ordered[-4:]
     segments, files = [], []
-    for name in chosen:
+    for name in ordered[-4:]:
         data, info = read_regular(root / name, 1024 * 1024, tail=True, growing=name == "current")
-        expected = before[name]
-        actual = (
-            info["device"],
-            info["inode"],
-            info["size_before"],
-            info["mtime_ns_before"],
-        )
-        if actual[:2] != expected[:2] or (
-            (name != "current" and actual != expected)
-            or (name == "current" and actual[2] < expected[2])
-        ):
+        actual = (info["device"], info["inode"], info["size_before"], info["mtime_ns_before"])
+        if log_identity_changed(name, actual, before[name]):
             raise ValueError("Log identity changed before read")
         segments.append((name, data, info))
         files.append({"name": name, **info})
-    after = log_inventory(root)
-    if set(after) != set(before):
-        raise ValueError("Log inventory changed during read")
-    for name, expected in before.items():
-        actual = after[name]
-        if actual[:2] != expected[:2] or (
-            (name != "current" and actual != expected)
-            or (name == "current" and actual[2] < expected[2])
-        ):
-            raise ValueError("Log identity changed during read")
-    for name, _data, info in segments:
-        if after[name][2] < info["size_before"]:
-            raise ValueError("Log truncated after read")
+    verify_log_inventory(root, before, segments)
     return frame_segments(segments, ordered), files
+
+
+def classify_provenance_line(raw, expected):
+    """Return (row, logged_at_unix, rejection) for one candidate line."""
+    try:
+        line = raw.decode("utf-8")
+    except UnicodeError:
+        return None, None, "rejected"
+    logged, row = tai64n(line), parse_provenance(line)
+    if logged is None or row is None or len(raw) > MAX_FRAMED_LINE:
+        return None, None, "rejected"
+    if row["pid"] != expected["pid"] or (
+        expected["sender"] is not None and row["sender"] != expected["sender"]
+    ):
+        return row, logged, "mismatched"
+    if not (
+        expected["observed_monotonic_min"]
+        <= row["observed_at"]
+        <= expected["observed_monotonic_max"]
+        and expected["logged_realtime_min"] <= logged <= expected["logged_realtime_max"]
+    ):
+        return row, logged, "outside"
+    return row, logged, None
+
+
+def record_evidence(row, logged, raw, fragments):
+    return {
+        "record": row,
+        "logged_at_unix": logged,
+        "log_framing": {
+            "files": fragments,
+            "joined_rotation_boundary": len(fragments) > 1,
+            "assembled_line_bytes": len(raw),
+            "assembled_line_sha256": hashlib.sha256(raw).hexdigest(),
+            "continuity": "Adjacent names in stable observed full directory inventory; no earlier deletion history is proved.",
+        },
+    }
+
+
+def resolve_record(records, result, runtime_root, expected, pid_lookup):
+    """Resolve the single distinct record, if any, into the result."""
+    if len(records) > 1:
+        result["status"] = "ambiguous"
+        return
+    if len(records) != 1:
+        return
+    match = next(iter(records.values()))
+    own = [m for m in match["record"]["modules"] if m["module"] == "inverter_control.dbus_native"]
+    if (
+        len(own) != 1
+        or own[0]["status"] != "current_file_hashed"
+        or own[0]["file"] != str(runtime_root / DBUS_NATIVE_SOURCE)
+        or own[0]["current_file_sha256"] != expected["runtime_hashes"][DBUS_NATIVE_SOURCE]
+    ):
+        result["status"] = "record_runtime_module_mismatch"
+        return
+    sender_pid = pid_lookup(match["record"]["sender"])
+    if not positive_int(sender_pid) or sender_pid != expected["pid"]:
+        raise ValueError("D-Bus sender does not belong to expected process")
+    result.update(
+        status="matched_runtime_record",
+        confirmed_sender=match["record"]["sender"],
+        sender_owner_pid=sender_pid,
+        **match,
+    )
 
 
 def collect(runtime_root, log_root, proc_root, expected, *, pid_lookup=lookup_sender_pid):
@@ -373,59 +469,29 @@ def collect(runtime_root, log_root, proc_root, expected, *, pid_lookup=lookup_se
     before = runtime_snapshot(runtime_root, proc_root, expected)
     lines, files = read_log_lines(log_root)
     records = {}
-    rejected, outside, mismatched, seen = 0, 0, 0, 0
+    counts = {"rejected": 0, "outside": 0, "mismatched": 0}
+    seen = 0
     for raw, fragments in lines:
         if b"writer_provenance" not in raw:
             continue
         seen += 1
         if seen > 128:
             raise ValueError("Provenance candidate limit exceeded")
-        try:
-            line = raw.decode("utf-8")
-        except UnicodeError:
-            rejected += 1
-            continue
-        logged, row = tai64n(line), parse_provenance(line)
-        if logged is None or row is None or len(raw) > MAX_FRAMED_LINE:
-            rejected += 1
-            continue
-        if row["pid"] != expected["pid"] or (
-            expected["sender"] is not None and row["sender"] != expected["sender"]
-        ):
-            mismatched += 1
-            continue
-        if not (
-            expected["observed_monotonic_min"]
-            <= row["observed_at"]
-            <= expected["observed_monotonic_max"]
-            and expected["logged_realtime_min"] <= logged <= expected["logged_realtime_max"]
-        ):
-            outside += 1
+        row, logged, rejection = classify_provenance_line(raw, expected)
+        if rejection:
+            counts[rejection] += 1
             continue
         identity = json.dumps(row, sort_keys=True, allow_nan=False)
-        records.setdefault(
-            identity,
-            {
-                "record": row,
-                "logged_at_unix": logged,
-                "log_framing": {
-                    "files": fragments,
-                    "joined_rotation_boundary": len(fragments) > 1,
-                    "assembled_line_bytes": len(raw),
-                    "assembled_line_sha256": hashlib.sha256(raw).hexdigest(),
-                    "continuity": "Adjacent names in stable observed full directory inventory; no earlier deletion history is proved.",
-                },
-            },
-        )
+        records.setdefault(identity, record_evidence(row, logged, raw, fragments))
     result = {
         "status": "unavailable",
         "runtime_assertions": "passed_current_disk_and_process_snapshot",
         "identity": before,
         "files": files,
         "valid_distinct_records": len(records),
-        "rejected_candidates": rejected,
-        "outside_expected_window": outside,
-        "other_pid_or_sender": mismatched,
+        "rejected_candidates": counts["rejected"],
+        "outside_expected_window": counts["outside"],
+        "other_pid_or_sender": counts["mismatched"],
         "record": None,
         "limitations": [
             "Current runtime and module file hashes are disk evidence, not proof of loaded compiled bytes.",
@@ -436,30 +502,7 @@ def collect(runtime_root, log_root, proc_root, expected, *, pid_lookup=lookup_se
             "Process/boot before-and-after checks cover this read; record identity also relies on the supplied fresh wall-clock and monotonic windows.",
         ],
     }
-    if len(records) > 1:
-        result["status"] = "ambiguous"
-    elif len(records) == 1:
-        match = next(iter(records.values()))
-        own = [
-            m for m in match["record"]["modules"] if m["module"] == "inverter_control.dbus_native"
-        ]
-        if (
-            len(own) != 1
-            or own[0]["status"] != "current_file_hashed"
-            or own[0]["file"] != str(runtime_root / DBUS_NATIVE_SOURCE)
-            or own[0]["current_file_sha256"] != expected["runtime_hashes"][DBUS_NATIVE_SOURCE]
-        ):
-            result["status"] = "record_runtime_module_mismatch"
-        else:
-            sender_pid = pid_lookup(match["record"]["sender"])
-            if not positive_int(sender_pid) or sender_pid != expected["pid"]:
-                raise ValueError("D-Bus sender does not belong to expected process")
-            result.update(
-                status="matched_runtime_record",
-                confirmed_sender=match["record"]["sender"],
-                sender_owner_pid=sender_pid,
-                **match,
-            )
+    resolve_record(records, result, runtime_root, expected, pid_lookup)
     after = runtime_snapshot(runtime_root, proc_root, expected)
     if before != after:
         raise ValueError("Runtime/process identity changed during read")

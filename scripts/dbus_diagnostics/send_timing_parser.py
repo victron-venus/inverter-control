@@ -104,58 +104,39 @@ def schema_name(value):
     }.get(frozenset(value))
 
 
-def validate_timing(value):
-    """Return the original exact-schema record, or None; never add success claims."""
-    if type(value) is not dict:
-        return None
-    schema = schema_name(value)
-    if schema is None:
-        return None
-    if schema == "write_lock":
-        anchors = value["anchors"]
-        if (
-            value["phase"] != "write_lock"
-            or value["clock"] != "monotonic"
-            or not identifier(value["pid"], False)
-            or not identifier(value["caller_native_tid"], False)
-            or type(anchors) is not dict
-            or set(anchors) != {"lock_requested_at", "lock_acquired_at"}
-            or not all(number(x, False) for x in anchors.values())
-            or not ordered(anchors, ("lock_requested_at", "lock_acquired_at"))
-        ):
-            return None
-        return (
-            value
-            if duration_matches(
-                value["lock_wait_ms"],
-                anchors["lock_requested_at"],
-                anchors["lock_acquired_at"],
-                anchors["lock_acquired_at"],
-            )
-            else None
-        )
-    if value["sender"] is not None and (
-        type(value["sender"]) is not str
-        or re.fullmatch(r":\d+\.\d+", value["sender"], re.ASCII) is None
-    ):
-        return None
-    if not identifier(value["serial"]) or not all(number(value[k]) for k in DURATIONS):
-        return None
-    if schema == "legacy":
-        return value
+def validate_write_lock(value):
     anchors = value["anchors"]
-    expected = ANCHORS | SEND_ANCHORS if schema == "send_native" else ANCHORS
     if (
-        value["phase"] != "native_call"
+        value["phase"] != "write_lock"
         or value["clock"] != "monotonic"
         or not identifier(value["pid"], False)
-        or not all(identifier(value[k]) for k in ("caller_native_tid", "loop_native_tid"))
+        or not identifier(value["caller_native_tid"], False)
         or type(anchors) is not dict
-        or set(anchors) != expected
-        or not all(number(x) for x in anchors.values())
-        or not all(number(anchors[k], False) for k in ("started_at", "returned_at"))
+        or set(anchors) != {"lock_requested_at", "lock_acquired_at"}
+        or not all(number(x, False) for x in anchors.values())
+        or not ordered(anchors, ("lock_requested_at", "lock_acquired_at"))
     ):
         return None
+    if not duration_matches(
+        value["lock_wait_ms"],
+        anchors["lock_requested_at"],
+        anchors["lock_acquired_at"],
+        anchors["lock_acquired_at"],
+    ):
+        return None
+    return value
+
+
+def common_timing_fields_valid(value):
+    sender = value["sender"]
+    if sender is not None and (
+        type(sender) is not str or re.fullmatch(r":\d+\.\d+", sender, re.ASCII) is None
+    ):
+        return False
+    return identifier(value["serial"]) and all(number(value[k]) for k in DURATIONS)
+
+
+def native_anchor_chains(schema):
     chains = [
         (
             "started_at",
@@ -169,25 +150,44 @@ def validate_timing(value):
         ),
         ("started_at", "submitted_at", "returned_at"),
     ]
-    if schema == "send_native":
-        chains.append(
-            (
-                "call_started_at",
-                "send_started_at",
-                "send_returned_at",
-                "send_done_observed_at",
-                "call_finished_at",
-            )
+    if schema != "send_native":
+        return chains
+    chains.append(
+        (
+            "call_started_at",
+            "send_started_at",
+            "send_returned_at",
+            "send_done_observed_at",
+            "call_finished_at",
         )
-        # Reply observation and queued send-done callbacks may occur in either
-        # order. There is deliberately no edge between these two observers.
-        chains.append(("send_returned_at", "reply_observed_at"))
+    )
+    # Reply observation and queued send-done callbacks may occur in either
+    # order. There is deliberately no edge between these two observers.
+    chains.append(("send_returned_at", "reply_observed_at"))
+    return chains
+
+
+def validate_native_timing(value, schema):
+    anchors = value["anchors"]
+    expected = ANCHORS | SEND_ANCHORS if schema == "send_native" else ANCHORS
+    if (
+        value["phase"] != "native_call"
+        or value["clock"] != "monotonic"
+        or not identifier(value["pid"], False)
+        or not all(identifier(value[k]) for k in ("caller_native_tid", "loop_native_tid"))
+        or type(anchors) is not dict
+        or set(anchors) != expected
+        or not all(number(x) for x in anchors.values())
+        or not all(number(anchors[k], False) for k in ("started_at", "returned_at"))
+    ):
+        return None
+    if schema == "send_native":
         cancelled = value["send_future_cancelled"]
         if cancelled is not None and (
             type(cancelled) is not bool or anchors["send_done_observed_at"] is None
         ):
             return None
-    if not all(ordered(anchors, chain) for chain in chains):
+    if not all(ordered(anchors, chain) for chain in native_anchor_chains(schema)):
         return None
     for name, (a, b) in PAIRS.items():
         if name in value and not duration_matches(
@@ -195,6 +195,22 @@ def validate_timing(value):
         ):
             return None
     return value
+
+
+def validate_timing(value):
+    """Return the original exact-schema record, or None; never add success claims."""
+    if type(value) is not dict:
+        return None
+    schema = schema_name(value)
+    if schema is None:
+        return None
+    if schema == "write_lock":
+        return validate_write_lock(value)
+    if not common_timing_fields_valid(value):
+        return None
+    if schema == "legacy":
+        return value
+    return validate_native_timing(value, schema)
 
 
 def parse_timing(line):

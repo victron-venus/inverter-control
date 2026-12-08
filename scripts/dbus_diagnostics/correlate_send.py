@@ -199,139 +199,135 @@ def monitor_record(row):
     return {**row, "serial": serial}
 
 
-def correlate(capture, logs):
-    clock = ClockMap(capture["before"]["clock_bracket"], capture["after"]["clock_bracket"])
-    window = CaptureWindow(capture, clock)
-    records = capture["dbus"]
-    natives, locks = logs["native_calls"], logs["lock_waits"]
-    if not all(type(items) is list for items in (records, natives, locks)):
-        raise ValueError("Expected record lists")
-    if len(records) > 100000 or len(natives) > 10000 or len(locks) > 10000:
-        raise ValueError("Offline record limit exceeded")
-    expected_pid = capture["before"].get("pids", {}).get("inverter-control")
-    if expected_pid is not None and not identifier(expected_pid, False):
-        raise ValueError("Invalid capture process identity")
+def classify_monitor_row(row, clock, window):
+    """Return a validated monitor record or its rejection reason."""
+    record = monitor_record(row)
+    if record is None:
+        return None, "invalid_monitor_schema"
+    if not (
+        clock.brackets[0]["realtime"] <= record["monitor_time"] <= clock.brackets[1]["realtime"]
+    ):
+        return record, "outside_clock_window"
+    if not window.contains_realtime(record["monitor_time"]):
+        return record, "outside_capture_window"
+    return record, None
+
+
+def group_monitor_records(records, clock, window, rejected_monitor):
     grouped = collections.defaultdict(list)
-    rejected_monitor = []
     for index, row in enumerate(records):
-        record = monitor_record(row)
-        if record is None:
-            rejected_monitor.append({"index": index, "reason": "invalid_monitor_schema"})
-        elif (
-            not clock.brackets[0]["realtime"]
-            <= record["monitor_time"]
-            <= clock.brackets[1]["realtime"]
-        ):
-            rejected_monitor.append({"index": index, "reason": "outside_clock_window"})
-        elif not window.contains_realtime(record["monitor_time"]):
-            rejected_monitor.append({"index": index, "reason": "outside_capture_window"})
+        record, reason = classify_monitor_row(row, clock, window)
+        if reason:
+            rejected_monitor.append({"index": index, "reason": reason})
         else:
             grouped[(record["sender"], record["serial"])].append(record)
-    parsed = [annotated_timing(row) for row in natives]
-    counts = collections.Counter(
-        (row["sender"], row["serial"]) for row in parsed if row and schema_name(row) != "write_lock"
-    )
-    matches, unmatched = [], []
-    for index, row in enumerate(parsed):
-        reason = None
-        if row is None or schema_name(row) == "write_lock":
-            unmatched.append({"index": index, "reason": "invalid_native_schema"})
-            continue
-        key = (row["sender"], row["serial"])
-        events = grouped[key]
-        calls = [r for r in events if r["kind"] == "mc"]
-        replies = [r for r in events if r["kind"] in ("mr", "err")]
-        anchors = row.get("anchors", {})
-        if None in key:
-            reason = "missing_sender_or_serial"
-        elif counts[key] != 1:
-            reason = "duplicate_native_identity"
-        elif any(anchors.get(k) is None for k in ("call_started_at", "returned_at")):
-            reason = "native_window_anchors_unavailable"
-        elif any(clock.realtime(anchors[k]) is None for k in ("call_started_at", "returned_at")):
-            reason = "native_outside_clock_window"
-        elif any(
-            not window.contains_monotonic(anchors[k]) for k in ("call_started_at", "returned_at")
-        ):
-            reason = "native_outside_capture_window"
-        elif len(calls) != 1 or len(replies) != 1:
-            reason = "missing_or_ambiguous_monitor_pair"
-        elif replies[0]["monitor_time"] < calls[0]["monitor_time"]:
-            reason = "monitor_reply_precedes_call"
-        elif not math.isclose(
-            replies[0]["duration_ms"],
-            (replies[0]["monitor_time"] - calls[0]["monitor_time"]) * 1000,
-            rel_tol=0,
-            abs_tol=0.0011,
-        ):
-            reason = "monitor_duration_mismatch"
-        elif expected_pid is not None and row.get("pid", expected_pid) != expected_pid:
-            reason = "capture_process_mismatch"
-        if reason:
-            unmatched.append(
-                {
-                    "index": index,
-                    "sender": key[0],
-                    "serial": key[1],
-                    "reason": reason,
-                    "calls": len(calls),
-                    "replies": len(replies),
-                }
-            )
-            continue
-        call, reply = calls[0], replies[0]
+    return grouped
 
-        def a(name, points=anchors):
-            return points.get(name)
 
-        def rt(name, anchor=a):
-            return clock.realtime(anchor(name))
+def native_reject_reason(row, key, calls, replies, counts, clock, window, expected_pid):
+    """Return why a parsed native record cannot be matched, or None."""
+    anchors = row.get("anchors", {})
+    if None in key:
+        return "missing_sender_or_serial"
+    if counts[key] != 1:
+        return "duplicate_native_identity"
+    if any(anchors.get(k) is None for k in ("call_started_at", "returned_at")):
+        return "native_window_anchors_unavailable"
+    if any(clock.realtime(anchors[k]) is None for k in ("call_started_at", "returned_at")):
+        return "native_outside_clock_window"
+    if any(not window.contains_monotonic(anchors[k]) for k in ("call_started_at", "returned_at")):
+        return "native_outside_capture_window"
+    if len(calls) != 1 or len(replies) != 1:
+        return "missing_or_ambiguous_monitor_pair"
+    if replies[0]["monitor_time"] < calls[0]["monitor_time"]:
+        return "monitor_reply_precedes_call"
+    if not math.isclose(
+        replies[0]["duration_ms"],
+        (replies[0]["monitor_time"] - calls[0]["monitor_time"]) * 1000,
+        rel_tol=0,
+        abs_tol=0.0011,
+    ):
+        return "monitor_duration_mismatch"
+    if expected_pid is not None and row.get("pid", expected_pid) != expected_pid:
+        return "capture_process_mismatch"
+    return None
 
-        parts = {
-            "client_call_entry_to_monitor_call_ms": delta(
-                rt("call_started_at"), call["monitor_time"]
-            ),
-            "call_entry_to_send_start_ms": delta(a("call_started_at"), a("send_started_at")),
-            "send_sync_ms": row.get("send_sync_ms"),
-            "send_return_to_done_observer_ms": row.get("send_return_to_done_observer_ms"),
-            "send_start_to_monitor_call_ms": delta(rt("send_started_at"), call["monitor_time"]),
-            "send_return_to_monitor_call_ms": delta(rt("send_returned_at"), call["monitor_time"]),
-            "send_done_observer_to_monitor_call_ms": delta(
-                rt("send_done_observed_at"), call["monitor_time"]
-            ),
-            "monitor_call_to_reply_ms": delta(call["monitor_time"], reply["monitor_time"]),
-            "monitor_reply_to_client_reply_observer_ms": delta(
-                reply["monitor_time"], rt("reply_observed_at")
-            ),
-            "send_done_observer_to_reply_observer_ms": delta(
-                a("send_done_observed_at"), a("reply_observed_at")
-            ),
-            "reply_observer_to_coroutine_resume_ms": row.get("reply_observer_to_resume_ms"),
-            "coroutine_cleanup_ms": delta(a("call_finished_at"), a("completed_at")),
-            "caller_wakeup_ms": row.get("caller_wakeup_ms"),
+
+def match_parts(row, anchors, call, reply, clock):
+    """Build signed observational stage partitions for one matched call."""
+
+    def a(name, points=anchors):
+        return points.get(name)
+
+    def rt(name, anchor=a):
+        return clock.realtime(anchor(name))
+
+    return {
+        "client_call_entry_to_monitor_call_ms": delta(rt("call_started_at"), call["monitor_time"]),
+        "call_entry_to_send_start_ms": delta(a("call_started_at"), a("send_started_at")),
+        "send_sync_ms": row.get("send_sync_ms"),
+        "send_return_to_done_observer_ms": row.get("send_return_to_done_observer_ms"),
+        "send_start_to_monitor_call_ms": delta(rt("send_started_at"), call["monitor_time"]),
+        "send_return_to_monitor_call_ms": delta(rt("send_returned_at"), call["monitor_time"]),
+        "send_done_observer_to_monitor_call_ms": delta(
+            rt("send_done_observed_at"), call["monitor_time"]
+        ),
+        "monitor_call_to_reply_ms": delta(call["monitor_time"], reply["monitor_time"]),
+        "monitor_reply_to_client_reply_observer_ms": delta(
+            reply["monitor_time"], rt("reply_observed_at")
+        ),
+        "send_done_observer_to_reply_observer_ms": delta(
+            a("send_done_observed_at"), a("reply_observed_at")
+        ),
+        "reply_observer_to_coroutine_resume_ms": row.get("reply_observer_to_resume_ms"),
+        "coroutine_cleanup_ms": delta(a("call_finished_at"), a("completed_at")),
+        "caller_wakeup_ms": row.get("caller_wakeup_ms"),
+    }
+
+
+def match_native_row(index, row, grouped, counts, clock, window, expected_pid):
+    """Return (match, rejection) for one parsed native timing record."""
+    if row is None or schema_name(row) == "write_lock":
+        return None, {"index": index, "reason": "invalid_native_schema"}
+    key = (row["sender"], row["serial"])
+    events = grouped[key]
+    calls = [r for r in events if r["kind"] == "mc"]
+    replies = [r for r in events if r["kind"] in ("mr", "err")]
+    reason = native_reject_reason(row, key, calls, replies, counts, clock, window, expected_pid)
+    if reason:
+        return None, {
+            "index": index,
+            "sender": key[0],
+            "serial": key[1],
+            "reason": reason,
+            "calls": len(calls),
+            "replies": len(replies),
         }
-        matches.append(
-            {
-                "sender": key[0],
-                "serial": key[1],
-                "schema": schema_name(row),
-                "pid": row.get("pid"),
-                "total_ms": row["total_ms"],
-                "monitor_reply_kind": reply["kind"],
-                "send_future_cancelled": row.get("send_future_cancelled"),
-                "application_ack": "unavailable: timing and profile contain no SetValue return body",
-                "anchors_after_caller_return": sorted(
-                    name
-                    for name, stamp in anchors.items()
-                    if stamp is not None and stamp > anchors["returned_at"]
-                ),
-                "parts": parts,
-                "negative_observer_partitions": [
-                    name for name, value in parts.items() if value is not None and value < 0
-                ],
-            }
-        )
-    parsed_locks = [annotated_timing(row) for row in locks]
+    call, reply = calls[0], replies[0]
+    anchors = row.get("anchors", {})
+    parts = match_parts(row, anchors, call, reply, clock)
+    return {
+        "sender": key[0],
+        "serial": key[1],
+        "schema": schema_name(row),
+        "pid": row.get("pid"),
+        "total_ms": row["total_ms"],
+        "monitor_reply_kind": reply["kind"],
+        "send_future_cancelled": row.get("send_future_cancelled"),
+        "application_ack": "unavailable: timing and profile contain no SetValue return body",
+        "anchors_after_caller_return": sorted(
+            name
+            for name, stamp in anchors.items()
+            if stamp is not None and stamp > anchors["returned_at"]
+        ),
+        "parts": parts,
+        "negative_observer_partitions": [
+            name for name, value in parts.items() if value is not None and value < 0
+        ],
+    }, None
+
+
+def match_lock_records(parsed_locks, window, expected_pid):
     valid_locks, unmatched_locks = [], []
     for index, row in enumerate(parsed_locks):
         if row is None or schema_name(row) != "write_lock":
@@ -344,6 +340,38 @@ def correlate(capture, logs):
             valid_locks.append(row)
             continue
         unmatched_locks.append({"index": index, "reason": reason})
+    return valid_locks, unmatched_locks
+
+
+def correlate(capture, logs):
+    clock = ClockMap(capture["before"]["clock_bracket"], capture["after"]["clock_bracket"])
+    window = CaptureWindow(capture, clock)
+    records = capture["dbus"]
+    natives, locks = logs["native_calls"], logs["lock_waits"]
+    if not all(type(items) is list for items in (records, natives, locks)):
+        raise ValueError("Expected record lists")
+    if len(records) > 100000 or len(natives) > 10000 or len(locks) > 10000:
+        raise ValueError("Offline record limit exceeded")
+    expected_pid = capture["before"].get("pids", {}).get("inverter-control")
+    if expected_pid is not None and not identifier(expected_pid, False):
+        raise ValueError("Invalid capture process identity")
+    rejected_monitor = []
+    grouped = group_monitor_records(records, clock, window, rejected_monitor)
+    parsed = [annotated_timing(row) for row in natives]
+    counts = collections.Counter(
+        (row["sender"], row["serial"]) for row in parsed if row and schema_name(row) != "write_lock"
+    )
+    matches, unmatched = [], []
+    for index, row in enumerate(parsed):
+        match, rejection = match_native_row(
+            index, row, grouped, counts, clock, window, expected_pid
+        )
+        if rejection is not None:
+            unmatched.append(rejection)
+        else:
+            matches.append(match)
+    parsed_locks = [annotated_timing(row) for row in locks]
+    valid_locks, unmatched_locks = match_lock_records(parsed_locks, window, expected_pid)
     fields = sorted({name for row in matches for name in row["parts"]})
     return {
         "native_records": len(natives),
