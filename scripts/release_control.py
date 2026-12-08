@@ -104,6 +104,13 @@ API_PATHS = {
     "PATCH": (r"releases/[1-9]\d*",),
     "PUT": (r"contents/release-version-state\.json",),
 }
+API_MODES = {
+    "json": [],
+    # Canonical JSON framing prevents a malformed page body from spoofing
+    # the next --include HTTP header when a later request fails.
+    "pages": ["--paginate", "--jq", "tojson"],
+    "asset": ["-H", "Accept: application/octet-stream"],
+}
 SHA256_PATTERN = r"[0-9a-f]{64}"
 SHA_RE = re.compile(r"[0-9a-f]{40}\Z")
 NAME_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._+-]{0,199}\Z")
@@ -584,6 +591,37 @@ class GitHub:
         mode: str = "json",
     ) -> bytes:
         """Call only allowed REST routes with fixed flags and one positional endpoint."""
+        body = self._validate_request(path, method, body)
+        require(
+            mode in API_MODES and (mode == "json" or method == "GET"), "Invalid API mode"
+        )
+        endpoint = self._request_endpoint(path, mode)
+        command = [
+            "gh", "api", "--hostname", GITHUB_HOSTNAME, "--include",
+            "--method", method,
+            *API_MODES[mode],
+            *(["--input", "-"] if body is not None else []),
+            "--", endpoint,
+        ]
+        # Retry whole GET responses only. Existing download APIs remain unchanged;
+        # publication writes are never replayed.
+        if method == "GET":
+            if mode == "asset" or path.endswith("/zip"):
+                return self._read_get(command, endpoint, timeout=API_BINARY_READ_TIMEOUT)
+            return self._metadata_read(command, endpoint, mode == "pages")
+        # Developer/CI toolchain selected by the invoking operator via PATH.
+        result = subprocess.run(  # nosec B603
+            command,
+            input=json_bytes(body) if body is not None else None,
+            capture_output=True,
+            check=False,
+        )
+        return self.response(result, f"{method} {endpoint}", github_http_response(result.stdout))
+
+    def _validate_request(
+        self, path: str, method: str, body: JSONObject | None
+    ) -> JSONObject | None:
+        """Reject any route, body, or ledger write outside the fixed allowlists."""
         require(method in API_PATHS, "Unsupported API method")
         require(
             any(re.fullmatch(pattern, path, re.ASCII) for pattern in API_PATHS[method]),
@@ -605,48 +643,17 @@ class GitHub:
                 and set(body) <= {"branch", "content", "message", "sha"},
                 "Ledger writes must target the dedicated state branch",
             )
-        modes = {
-            "json": [],
-            # Canonical JSON framing prevents a malformed page body from spoofing
-            # the next --include HTTP header when a later request fails.
-            "pages": ["--paginate", "--jq", "tojson"],
-            "asset": ["-H", "Accept: application/octet-stream"],
-        }
-        require(
-            mode in modes and (mode == "json" or method == "GET"), "Invalid API mode"
-        )
+        return body
+
+    def _request_endpoint(self, path: str, mode: str) -> str:
+        """Build the single endpoint, adding the page size only for page reads."""
         endpoint = f"{self.base}/{path}".rstrip("/")
         if mode == "pages":
             # Large job pages can fail for partially rerun reusable workflows.
             # Keep --paginate so smaller responses retain the full inventory.
             page_size = 20 if path.endswith("/jobs") else 100
             endpoint += ("&" if "?" in endpoint else "?") + f"per_page={page_size}"
-        method_args = {
-            "GET": ["--method", "GET"],
-            "POST": ["--method", "POST"],
-            "PATCH": ["--method", "PATCH"],
-            "PUT": ["--method", "PUT"],
-        }[method]
-        command = [
-            "gh", "api", "--hostname", GITHUB_HOSTNAME, "--include",
-            *method_args, *modes[mode],
-            *(["--input", "-"] if body is not None else []),
-            "--", endpoint,
-        ]
-        # Retry whole GET responses only. Existing download APIs remain unchanged;
-        # publication writes are never replayed.
-        if method == "GET":
-            if mode == "asset" or path.endswith("/zip"):
-                return self._read_get(command, endpoint, timeout=API_BINARY_READ_TIMEOUT)
-            return self._metadata_read(command, endpoint, mode == "pages")
-        # Developer/CI toolchain selected by the invoking operator via PATH.
-        result = subprocess.run(  # nosec B603
-            command,
-            input=json_bytes(body) if body is not None else None,
-            capture_output=True,
-            check=False,
-        )
-        return self.response(result, f"{method} {endpoint}", github_http_response(result.stdout))
+        return endpoint
 
     @staticmethod
     def _denied_read_diagnostic(stderr: bytes, *, include_status: bool = True) -> bool:
