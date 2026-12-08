@@ -185,14 +185,14 @@ def monitor_record(row):
         or row.get("kind") not in ("mc", "mr", "err")
         or set(row) != (base if row["kind"] == "mc" else base | {"duration_ms"})
         or type(row["sender"]) is not str
-        or re.fullmatch(r":[0-9]+\.[0-9]+", row["sender"]) is None
+        or re.fullmatch(r":\d+\.\d+", row["sender"], re.ASCII) is None
         or not number(row["monitor_time"], False)
         or not number(row["collector_monotonic"], False)
         or (row["kind"] != "mc" and not number(row["duration_ms"], False))
     ):
         return None
     serial = row["serial"]
-    if type(serial) is str and re.fullmatch(r"[0-9]{1,20}", serial):
+    if type(serial) is str and re.fullmatch(r"\d{1,20}", serial, re.ASCII):
         serial = int(serial)
     if not identifier(serial, False):
         return None

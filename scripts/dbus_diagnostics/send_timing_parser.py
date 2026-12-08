@@ -136,7 +136,7 @@ def validate_timing(value):
         )
     if value["sender"] is not None and (
         type(value["sender"]) is not str
-        or re.fullmatch(r":[0-9]+\.[0-9]+", value["sender"]) is None
+        or re.fullmatch(r":\d+\.\d+", value["sender"], re.ASCII) is None
     ):
         return None
     if not identifier(value["serial"]) or not all(number(value[k]) for k in DURATIONS):
@@ -212,6 +212,10 @@ def parse_timing(line):
         return None
 
 
+def reject_constant(_value):
+    raise ValueError("Non-finite JSON")
+
+
 def unique_object(pairs):
     value = {}
     for key, item in pairs:
@@ -227,7 +231,7 @@ def load_json(path):
     return json.loads(
         path.read_text(),
         object_pairs_hook=unique_object,
-        parse_constant=lambda _x: (_ for _ in ()).throw(ValueError("Non-finite JSON")),
+        parse_constant=reject_constant,
     )
 
 

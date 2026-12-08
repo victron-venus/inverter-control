@@ -89,7 +89,7 @@ def code(value):
         and value["status"] == "captured_python_code"
         and value["format"] == "python-marshal-v4-sha256"
         and type(value["python"]) is str
-        and re.fullmatch(r"[0-9]{1,2}\.[0-9]{1,2}", value["python"]) is not None
+        and re.fullmatch(r"\d{1,2}\.\d{1,2}", value["python"], re.ASCII) is not None
         and digest(value["sha256"])
     )
 
@@ -132,7 +132,7 @@ def module(value):
         return (
             set(value) == base | {"error_type"}
             and text(value["error_type"], 256, False)
-            and re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", value["error_type"]) is not None
+            and re.fullmatch(r"[A-Za-z_]\w*", value["error_type"], re.ASCII) is not None
         )
     return (
         status == "current_file_hashed"
@@ -160,7 +160,7 @@ def validate_provenance(value):
             or not text(value["sender"], 128)
             or (
                 value["sender"] is not None
-                and re.fullmatch(r":[0-9]+\.[0-9]+", value["sender"]) is None
+                and re.fullmatch(r":\d+\.\d+", value["sender"], re.ASCII) is None
             )
             or type(value["send_returned"]) is not bool
             or type(value["modules_truncated"]) is not bool
@@ -228,6 +228,5 @@ def parse_provenance(line):
         ValueError,
         OverflowError,
         RecursionError,
-        UnicodeError,
     ):
         return None

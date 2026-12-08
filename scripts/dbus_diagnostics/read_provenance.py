@@ -41,6 +41,7 @@ REQUIRED = {
     "boot_id",
 }
 MAX_RUNTIME_FILES = 130  # 128 package entries plus main.py and version.
+DBUS_NATIVE_SOURCE = "inverter_control/dbus_native.py"
 SOURCE_NAME = re.compile(r"(?:version|main\.py|inverter_control/[a-z_][a-z0-9_]*\.py)")
 LOG_NAME = re.compile(r"(?:current|@[0-9a-f]{24}(?:\.[su])?)")
 
@@ -107,7 +108,7 @@ def validate_expectations(value):
             value["sender"] is not None
             and (
                 type(value["sender"]) is not str
-                or re.fullmatch(r":[0-9]+\.[0-9]+", value["sender"]) is None
+                or re.fullmatch(r":\d+\.\d+", value["sender"], re.ASCII) is None
                 or len(value["sender"]) > 128
             )
         )
@@ -126,7 +127,7 @@ def validate_expectations(value):
         or not {
             "version",
             "main.py",
-            "inverter_control/dbus_native.py",
+            DBUS_NATIVE_SOURCE,
             "inverter_control/victron.py",
         }.issubset(hashes)
         or not all(
@@ -229,7 +230,7 @@ finally:
 def lookup_sender_pid(sender):
     if (
         type(sender) is not str
-        or re.fullmatch(r":[0-9]+\.[0-9]+", sender) is None
+        or re.fullmatch(r":\d+\.\d+", sender, re.ASCII) is None
         or len(sender) > 128
     ):
         raise ValueError("Invalid sender for PID lookup")
@@ -245,7 +246,7 @@ def lookup_sender_pid(sender):
         )
     except subprocess.TimeoutExpired as error:
         raise ValueError("Sender PID lookup timed out") from error
-    if result.returncode or re.fullmatch(rb"[0-9]{1,10}\n", result.stdout) is None:
+    if result.returncode or re.fullmatch(rb"\d{1,10}\n", result.stdout) is None:
         raise ValueError("Sender PID lookup failed")
     pid = int(result.stdout)
     if not positive_int(pid):
@@ -445,9 +446,8 @@ def collect(runtime_root, log_root, proc_root, expected, *, pid_lookup=lookup_se
         if (
             len(own) != 1
             or own[0]["status"] != "current_file_hashed"
-            or own[0]["file"] != str(runtime_root / "inverter_control/dbus_native.py")
-            or own[0]["current_file_sha256"]
-            != expected["runtime_hashes"]["inverter_control/dbus_native.py"]
+            or own[0]["file"] != str(runtime_root / DBUS_NATIVE_SOURCE)
+            or own[0]["current_file_sha256"] != expected["runtime_hashes"][DBUS_NATIVE_SOURCE]
         ):
             result["status"] = "record_runtime_module_mismatch"
         else:
@@ -484,7 +484,7 @@ def main():
     try:
         expected = read_expectations(sys.stdin.buffer)
         result = collect(args.runtime_root, args.log_root, args.proc_root, expected)
-    except (ValueError, OSError, UnicodeError, KeyError, TypeError) as error:
+    except (ValueError, OSError, KeyError, TypeError) as error:
         result = {
             "status": "rejected",
             "error_type": type(error).__name__,
