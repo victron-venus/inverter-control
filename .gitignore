@@ -39,10 +39,17 @@ config.local.py
 # Site config (contains API keys, tokens, IPs)
 site_config.py
 local_config.py
+# Legacy root configuration can contain live credentials before migration.
+/secrets.py
+# Operator-managed authentication files must not enter source or releases.
+*.token
+credentials/
+metrics.env
 HA_SENSORS.md
 
 LOGIC_RUS.md
 commit.txt
+pr-draft.txt
 release.sh
 release.txt
 postinstall.sh
@@ -55,6 +62,9 @@ PLAN.md
 
 # Agent memory files
 CLAUDE.md
+A*T.md
+A*S.md
+.fr*
 
 # Agent MCP config (local, machine-specific)
 .mcp.json
@@ -78,3 +88,19 @@ coverage.xml
 .release-plan.json
 .release-inputs.json
 release-assets/
+
+# Private deployment settings and operator tariffs
+deploy.local/
+electricity-tariff.json
+tariff-install.json
+
+# Local security scan output
+bandit-results.json
+bandit-results.sarif
+
+# Isolated RC fuzz runtime and local libFuzzer diagnostics
+.fuzz-venv/
+crash-*
+timeout-*
+oom-*
+AGENTS.md

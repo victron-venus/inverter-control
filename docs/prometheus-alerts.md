@@ -5,6 +5,49 @@ The controller exposes metrics on `:9102/metrics` when the service runs with
 document gives ready-made alert rules; Grafana/datasource wiring lives in the
 `venus-os-observability` repo.
 
+## Remote scraping on Venus OS
+
+The listener defaults to loopback and has no built-in TLS or authentication.
+Keep that default. For remote collection, run an authenticated SSH tunnel from
+the monitoring host, or use an authenticated TLS monitoring gateway. For
+example, after verifying the GX device's SSH host key:
+
+```sh
+ssh -N -L 19102:127.0.0.1:9102 root@cerbo
+```
+
+Configure the monitoring host's Prometheus to scrape `127.0.0.1:19102`, supervise
+the tunnel, and verify `up{job="inverter-control"} == 1` through that path.
+Do not disable SSH host-key verification. Use a dedicated restricted forwarding
+account where the platform permits it; a manually started tunnel is an example,
+not a durable production service configuration. A TLS gateway must authenticate
+and authorize every scrape and keep the daemon-facing link on the trusted host.
+
+Legacy installations may set `INVERTER_METRICS_HOST` in
+`/data/inverter-control/metrics.env` (mode 0600) to a non-loopback address. The
+service still supports this explicit override for compatibility, but it sends
+metrics without transport encryption and trusts every host that can connect.
+A private LAN alone does not provide the authenticated encrypted transport
+required by the recommended deployment profile. Remove the override and
+restart under the supervisor to restore loopback binding; package updates
+preserve this administrator-owned file. A successful localhost request does
+not prove the remote tunnel or gateway is working.
+
+The listener starts in a background supervisor. If the configured LAN address is
+not available yet during boot, or the port is temporarily occupied, inverter
+control continues while the supervisor retries after 1, 2, 4, 8, 16, then at most
+30 seconds between attempts. It always uses the configured address; recovery does
+not expose the endpoint on other interfaces. Metrics continue updating while
+binding is pending, and the same gauges are used when the listener recovers.
+If the HTTP serving thread exits, the supervisor releases its socket and starts a
+replacement. Normal service shutdown cancels pending retries and closes the
+listener. Startup and recovery messages include the bind address and port.
+
+`start()` reports whether background metrics service was enabled, not whether an
+HTTP socket is already ready. Verify recovery from the actual Prometheus server,
+especially after a reboot. An invalid port or missing `prometheus_client` disables
+the exporter with a log message and must be fixed in configuration or packaging.
+
 ## Metrics of interest
 
 | Metric | Labels | Meaning |
@@ -24,6 +67,15 @@ document gives ready-made alert rules; Grafana/datasource wiring lives in the
 groups:
   - name: inverter-control
     rules:
+      # Verify reachability independently of metrics emitted by the process.
+      - alert: InverterControlAgentUnreachable
+        expr: up{job="inverter-control"} == 0
+        for: 2m
+        labels:
+          severity: critical
+        annotations:
+          summary: "inverter-control agent unreachable from Prometheus"
+
       # Fast-signal path down >2 min: control degrades to 1s tree polls.
       - alert: InverterControlSignalPathDown
         expr: inverter_control_signals_healthy == 0

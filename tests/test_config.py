@@ -2,9 +2,11 @@
 Unit tests for Inverter Control Configuration
 """
 
+import ast
 import importlib.util
 import os
 import sys
+from pathlib import Path
 from types import ModuleType
 from unittest.mock import mock_open, patch
 
@@ -14,6 +16,65 @@ import pytest
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 
 from inverter_control import config
+
+
+def test_every_calculator_setting_is_exported():
+    """A new calculator option must not silently use its fallback in the daemon."""
+    source = Path(config.__file__).with_name("logic.py")
+    tree = ast.parse(source.read_text())
+    consumed = {
+        node.args[0].value
+        for node in ast.walk(tree)
+        if isinstance(node, ast.Call)
+        and isinstance(node.func, ast.Attribute)
+        and node.func.attr == "get"
+        and ast.unparse(node.func.value) in ("config", "self.config")
+        and node.args
+        and isinstance(node.args[0], ast.Constant)
+        and isinstance(node.args[0].value, str)
+    }
+    assert consumed <= set(config.EXPORTED_KEYS)
+    assert all(hasattr(config, key) for key in config.EXPORTED_KEYS)
+
+
+def test_every_active_example_setting_is_loaded(monkeypatch):
+    """Change every advertised setting so a hardcoded default cannot mask a missing import."""
+    overrides = {
+        "HA_URL": "https://ha.example.test:8123",
+        "HA_TOKEN": "your_token_here",  # nosec B105 - documented placeholder
+        "HA_SENSORS": {"net_usage": "sensor.override_usage"},
+        "VUE_SENSORS": {"garage": "Override"},
+        "HA_DUMP_LOADS": ["switch.override_load"],
+        "POWER_LIMIT_MIN": -1700,
+        "POWER_LIMIT_MAX": 1800,
+        "TOU_EXPENSIVE_START_HOUR": 20,
+        "TOU_EXPENSIVE_END_HOUR": 6,
+        "WATER_TANK_INSTANCE": 31,
+        "WATER_PUMP_INSTANCE": 3,
+        "WATER_VALVE_INSTANCE": 4,
+        "EV_INSTANCE": 33,
+        "EVCHARGER_INSTANCE": 44,
+        "GRID_EXPECTED_SERVICE": "com.victronenergy.grid.override",
+        "GRID_EXPECTED_PHASES": 1,
+        "SUBMETER_TRIM_ENABLED": True,
+        "USE_GRID_SUBMETER_AS_BACKUP": True,
+        "GRID_BACKUP_SERVICE": "com.victronenergy.acload.override",
+        "GRID_BACKUP_MAX_AGE_SECONDS": 45.0,
+        "GRID_BACKUP_RECOVERY_SECONDS": 7.0,
+        "GRID_LOSS_HOLD_SECONDS": 3.0,
+        "TIMEZONE": "Europe/Berlin",
+    }
+    example = Path(config.__file__).parents[1] / "local_config.example.py"
+    names = {
+        target.id
+        for node in ast.parse(example.read_text()).body
+        if isinstance(node, ast.Assign)
+        for target in node.targets
+        if isinstance(target, ast.Name)
+    }
+    assert names == set(overrides), "Exercise each advertised option with a non-default value"
+    loaded = TestCreepLocalConfig.load_config(monkeypatch, **overrides)
+    assert {name: getattr(loaded, name) for name in names} == overrides
 
 
 class TestConfigValidation:
@@ -60,7 +121,8 @@ class TestCreepLocalConfig:
     def load_config(monkeypatch, **overrides):
         local_config = ModuleType("local_config")
         local_config.HA_URL = "http://localhost:8123"
-        local_config.HA_TOKEN = ""
+        # Deliberate test credential, never used for authentication.
+        local_config.HA_TOKEN = ""  # nosec B105
         local_config.HA_SENSORS = {}
         local_config.VUE_SENSORS = {}
         local_config.HA_DUMP_LOADS = []
@@ -95,6 +157,27 @@ class TestCreepLocalConfig:
         with pytest.raises(ValueError, match=rf"{name} must be 0\.0-100\.0"):
             self.load_config(monkeypatch, **{name: value})
 
+    @pytest.mark.parametrize("name", ["TOU_EXPENSIVE_START_HOUR", "TOU_EXPENSIVE_END_HOUR"])
+    @pytest.mark.parametrize("value", [-2, 25, 100])
+    def test_out_of_range_tou_hour_fails_at_startup(self, monkeypatch, name, value):
+        """An invalid bootstrap hour cannot leave AddSetting and force charging blocked."""
+        with pytest.raises(ValueError, match=rf"{name} must be -1-24"):
+            self.load_config(monkeypatch, **{name: value})
+
+    @pytest.mark.parametrize("name", ["TOU_EXPENSIVE_START_HOUR", "TOU_EXPENSIVE_END_HOUR"])
+    @pytest.mark.parametrize("value", [-1.5, 15.5, 24.5])
+    def test_fractional_tou_hour_keeps_the_safe_default(self, monkeypatch, name, value):
+        """int(-1.5) would become -1 and silently disable the TOU guard."""
+        loaded = self.load_config(monkeypatch, **{name: value})
+        assert getattr(loaded, name) == (15 if name.endswith("START_HOUR") else 24)
+
+    @pytest.mark.parametrize("name", ["TOU_EXPENSIVE_START_HOUR", "TOU_EXPENSIVE_END_HOUR"])
+    @pytest.mark.parametrize("value", [0.0, 15.0, 24.0])
+    def test_integral_float_tou_hour_is_accepted(self, monkeypatch, name, value):
+        """An integral float is a valid hour and must not be rejected."""
+        loaded = self.load_config(monkeypatch, **{name: value})
+        assert getattr(loaded, name) == int(value)
+
 
 class TestGridLossLocalConfig:
     """The optional hold is loaded and validated before any hardware control."""
@@ -113,11 +196,65 @@ class TestGridLossLocalConfig:
             TestCreepLocalConfig.load_config(monkeypatch, GRID_LOSS_HOLD_SECONDS=value)
 
 
+class TestGridBackupLocalConfig:
+    def test_opt_in_default_and_explicit_flag(self, monkeypatch):
+        assert TestCreepLocalConfig.load_config(monkeypatch).USE_GRID_SUBMETER_AS_BACKUP is False
+        loaded = TestCreepLocalConfig.load_config(monkeypatch, USE_GRID_SUBMETER_AS_BACKUP=True)
+        assert loaded.USE_GRID_SUBMETER_AS_BACKUP is True
+
+    @pytest.mark.parametrize("value", ["true", 1, 0, None])
+    def test_flag_requires_real_boolean(self, monkeypatch, value):
+        with pytest.raises(ValueError, match="USE_GRID_SUBMETER_AS_BACKUP must be"):
+            TestCreepLocalConfig.load_config(monkeypatch, USE_GRID_SUBMETER_AS_BACKUP=value)
+
+    @pytest.mark.parametrize(
+        "text,value", [("true\n", True), (" FALSE ", False), ("1", True), ("0", False)]
+    )
+    def test_setuphelper_option_overrides_local_flag(self, monkeypatch, text, value):
+        monkeypatch.setattr(config.Path, "read_text", lambda _path: text)
+        loaded = TestCreepLocalConfig.load_config(
+            monkeypatch, USE_GRID_SUBMETER_AS_BACKUP=not value
+        )
+        assert loaded.USE_GRID_SUBMETER_AS_BACKUP is value
+
+    def test_invalid_setuphelper_option_fails_clearly(self, monkeypatch):
+        monkeypatch.setattr(config.Path, "read_text", lambda _path: "yes")
+        with pytest.raises(
+            ValueError, match="use_grid_submeter_as_backup must contain true or false"
+        ):
+            TestCreepLocalConfig.load_config(monkeypatch)
+
+
 class TestColors:
     """Test ANSI Colors class"""
 
-    def test_color_constants(self):
-        """Test color codes are valid ANSI sequences"""
+    @pytest.mark.parametrize("value", ["1", "true", "0"])
+    def test_no_color_removes_every_terminal_style(self, monkeypatch, value):
+        monkeypatch.setenv("NO_COLOR", value)
+        colors = TestCreepLocalConfig.load_config(monkeypatch).Colors
+        assert all(
+            getattr(colors, name) == ""
+            for name in (
+                "RED",
+                "GREEN",
+                "YELLOW",
+                "BLUE",
+                "MAGENTA",
+                "CYAN",
+                "WHITE",
+                "RESET",
+                "BOLD",
+            )
+        )
+
+    def test_empty_no_color_preserves_styles(self, monkeypatch):
+        monkeypatch.setenv("NO_COLOR", "")
+        assert TestCreepLocalConfig.load_config(monkeypatch).Colors.RED == "\033[31m"
+
+    def test_color_constants(self, monkeypatch):
+        """Test color codes are valid ANSI sequences when colors are enabled."""
+        monkeypatch.delenv("NO_COLOR", raising=False)
+        config = TestCreepLocalConfig.load_config(monkeypatch)
         assert config.Colors.RED.startswith("\033[31m")
         assert config.Colors.GREEN.startswith("\033[32m")
         assert config.Colors.YELLOW.startswith("\033[33m")
@@ -274,6 +411,11 @@ class TestValidationErrors:
         """Test validation catches negative LOOP_INTERVAL"""
         with patch("inverter_control.config.LOOP_INTERVAL", -1):
             with pytest.raises(ValueError, match="LOOP_INTERVAL must be positive"):
+                config._validate_config()
+
+    def test_trim_opt_in_rejects_string_boolean(self):
+        with patch("inverter_control.config.SUBMETER_TRIM_ENABLED", "false"):
+            with pytest.raises(ValueError, match="SUBMETER_TRIM_ENABLED must be.*bool"):
                 config._validate_config()
 
     def test_invalid_damping_factor(self):

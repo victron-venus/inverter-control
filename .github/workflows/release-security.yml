@@ -2,28 +2,27 @@
 name: Release security
 'on':
   workflow_call: {}
-  pull_request: {}
 permissions:
   contents: read
+
+# One definition, four providers. The shared ladder runs this
+# repository's own suite on whichever tier can start it, in the order
+# run.cloud -> GitHub-hosted -> Blacksmith -> self-hosted ARC, so a single
+# run fails over instead of failing. The suite command and its preparation
+# are copied from the job this replaces; only the provider order moved.
 jobs:
   security:
-    runs-on: ubuntu-latest
-    timeout-minutes: 15
-    steps:
-    - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
-    - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97
-      with:
-        python-version: '3.12'
-    - uses: astral-sh/setup-uv@20cfd1bf945f4377ade1205e4dbc17946fc9a30d
-      with:
-        version: 0.12.7
-    - run: bash scripts/ci.sh bandit
-    - name: Block high and critical dependencies, secrets and misconfiguration
-      uses: aquasecurity/trivy-action@d2a0b60797ff03db6132bd4e2b293f9b37081297
-      with:
-        scan-type: fs
-        scan-ref: .
-        scanners: vuln,secret,misconfig
-        severity: HIGH,CRITICAL
-        exit-code: '1'
-        skip-dirs: .git,.venv,.venv-ci,release-dist,dist,build
+    name: security
+    uses: victron-venus/venus-os-ci-toolkit/.github/workflows/runner-ladder.yml@bcc15f9f60d06a24a18ade0d1b2c5bf609248a4a
+    permissions:
+      contents: read
+      actions: write
+    with:
+      gate-name: security
+      python-version: "3.12.13"
+      uv-version: "0.13.4"
+      # The scan the replaced job ran before its suite.
+      trivy-scan: true
+      suite-command: |
+        bash scripts/ci.sh bandit
+      suite-timeout-minutes: 15

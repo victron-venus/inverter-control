@@ -27,6 +27,10 @@ class TestLogForwarder:
         # Patch the global constants
         self.state_patcher = patch.object(log_forwarder, "STATE_FILE", self.temp_state_file)
         self.state_patcher.start()
+        self.url_patcher = patch.object(
+            log_forwarder, "LOKI_URL", "https://example.com/loki/api/v1/push"
+        )
+        self.url_patcher.start()
 
         # Create test log file
         with open(self.temp_log_file, "w", encoding="utf-8") as f:
@@ -37,6 +41,7 @@ class TestLogForwarder:
     def teardown_method(self):
         """Clean up test environment."""
         self.state_patcher.stop()
+        self.url_patcher.stop()
         if os.path.exists(self.temp_state_file):
             os.unlink(self.temp_state_file)
         if os.path.exists(self.temp_log_file):
@@ -220,7 +225,7 @@ class TestLogForwarder:
         assert payload["streams"][0]["values"] == []
 
     @patch("inverter_control.log_forwarder.USE_REQUESTS", True)
-    @patch("inverter_control.log_forwarder.requests.post")
+    @patch("inverter_control.log_forwarder.requests.Session.post")
     def test_push_to_loki_success_requests(self, mock_post):
         """Test successful push with requests library."""
         mock_resp = MagicMock()
@@ -235,7 +240,7 @@ class TestLogForwarder:
         mock_post.assert_called_once()
 
     @patch("inverter_control.log_forwarder.USE_REQUESTS", True)
-    @patch("inverter_control.log_forwarder.requests.post")
+    @patch("inverter_control.log_forwarder.requests.Session.post")
     def test_push_to_loki_failure_requests(self, mock_post):
         """Test failed push with requests library."""
         import requests
@@ -326,18 +331,49 @@ class TestLogForwarder:
 
 @pytest.mark.parametrize("use_requests", [True, False])
 @pytest.mark.parametrize(
-    "url", ["file:///etc/passwd", "ftp://example.com/logs", "https:///logs", "logs"]
+    "url",
+    [
+        "file:///etc/passwd",
+        "ftp://example.com/logs",
+        "https:///logs",
+        "logs",
+        "http://example.com/push",
+        "http://192.0.2.1:3100/push",
+        "http://localhost:3100/push",
+        "http://127.0.0.2/push",
+        "http://127.1/push",
+        "http://127.0.0.1./push",
+        "http://2130706433/push",
+        "http://0x7f000001/push",
+        "http://0177.0.0.1/push",
+        "http://[0:0:0:0:0:0:0:1]/push",
+        "http://[::ffff:127.0.0.1]/push",
+        "http://127.0.0.1.example.com/push",
+        "http://example.com\\@127.0.0.1/push",
+    ],
 )
-def test_loki_rejects_non_http_endpoints(monkeypatch, use_requests, url):
+def test_loki_rejects_unsafe_endpoints(monkeypatch, use_requests, url):
     monkeypatch.setattr(log_forwarder, "USE_REQUESTS", use_requests)
     monkeypatch.setattr(log_forwarder, "LOKI_URL", url)
     with (
-        patch.object(log_forwarder.requests, "post") as post,
+        patch.object(log_forwarder.requests.Session, "post") as post,
         patch.object(log_forwarder.urllib.request, "build_opener") as opener,
     ):
         assert log_forwarder.push_to_loki({"streams": []}) is False
         post.assert_not_called()
         opener.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    "url",
+    [
+        "https://example.com/loki/api/v1/push",
+        "http://127.0.0.1:3100/loki/api/v1/push",
+        "http://[::1]:3100/loki/api/v1/push",
+    ],
+)
+def test_loki_accepts_https_and_literal_loopback(url):
+    log_forwarder.validate_loki_url(url)
 
 
 @pytest.mark.parametrize("use_requests", [True, False])
@@ -372,3 +408,115 @@ def test_loki_does_not_follow_redirects(monkeypatch, use_requests):
         server.shutdown()
         server.server_close()
         worker.join(timeout=2)
+
+
+def test_requests_loki_reads_separate_netrc_and_rotates_without_rebuild(monkeypatch, tmp_path):
+    """The supported Requests profile keeps Basic credentials out of the URL."""
+    import base64
+    from http.server import BaseHTTPRequestHandler, HTTPServer
+    from threading import Thread
+
+    observed = []
+
+    class Receiver(BaseHTTPRequestHandler):
+        def do_POST(self):
+            self.rfile.read(int(self.headers["Content-Length"]))
+            observed.append(self.headers.get("Authorization"))
+            self.send_response(204)
+            self.end_headers()
+
+    credentials = tmp_path / "loki.netrc"
+    credentials.write_text("machine 127.0.0.1 login fixture-user password first-fixture\n")
+    credentials.chmod(0o600)
+    monkeypatch.setenv("NETRC", str(credentials))
+    monkeypatch.setenv("no_proxy", "127.0.0.1")
+    monkeypatch.setattr(log_forwarder, "USE_REQUESTS", True)
+    server = HTTPServer(("127.0.0.1", 0), Receiver)
+    worker = Thread(target=server.serve_forever, daemon=True)
+    worker.start()
+    monkeypatch.setattr(log_forwarder, "LOKI_URL", f"http://127.0.0.1:{server.server_port}/loki")
+    try:
+        assert log_forwarder.push_to_loki({"streams": []})
+        replacement = tmp_path / "replacement.netrc"
+        replacement.write_text("machine 127.0.0.1 login fixture-user password second-fixture\n")
+        replacement.chmod(0o600)
+        replacement.replace(credentials)
+        assert log_forwarder.push_to_loki({"streams": []})
+        expected = [
+            "Basic " + base64.b64encode(value).decode("ascii")
+            for value in (b"fixture-user:first-fixture", b"fixture-user:second-fixture")
+        ]
+        assert observed == expected
+    finally:
+        server.shutdown()
+        server.server_close()
+        worker.join(timeout=2)
+
+
+@pytest.mark.parametrize("userinfo,explicit_netrc", [(True, False), (False, True)])
+def test_stdlib_never_silently_downgrades_explicit_authentication(
+    monkeypatch, userinfo, explicit_netrc
+):
+    monkeypatch.setattr(log_forwarder, "USE_REQUESTS", False)
+    monkeypatch.setattr(
+        log_forwarder,
+        "LOKI_URL",
+        "https://fixture-user:fixture-value@example.invalid/loki"
+        if userinfo
+        else "https://example.invalid/loki",
+    )
+    if explicit_netrc:
+        monkeypatch.setenv("NETRC", "/unused/explicit.netrc")
+    else:
+        monkeypatch.delenv("NETRC", raising=False)
+    with patch.object(log_forwarder.urllib.request, "build_opener") as opener:
+        assert not log_forwarder.push_to_loki({"streams": []})
+        opener.assert_not_called()
+
+
+def test_netrc_authorization_and_log_body_never_follow_cross_origin_redirect(monkeypatch, tmp_path):
+    from http.server import BaseHTTPRequestHandler, HTTPServer
+    from threading import Thread
+
+    original_headers = []
+    redirected = []
+
+    class OtherOrigin(BaseHTTPRequestHandler):
+        def do_POST(self):
+            redirected.append(self.path)
+            self.send_response(204)
+            self.end_headers()
+
+        do_GET = do_POST
+
+    other = HTTPServer(("127.0.0.1", 0), OtherOrigin)
+
+    class RedirectOrigin(BaseHTTPRequestHandler):
+        def do_POST(self):
+            self.rfile.read(int(self.headers["Content-Length"]))
+            original_headers.append(self.headers.get("Authorization"))
+            self.send_response(307)
+            self.send_header("Location", f"http://127.0.0.1:{other.server_port}/unexpected")
+            self.end_headers()
+
+    original = HTTPServer(("127.0.0.1", 0), RedirectOrigin)
+    workers = [Thread(target=server.serve_forever, daemon=True) for server in (original, other)]
+    for worker in workers:
+        worker.start()
+    credentials = tmp_path / "loki.netrc"
+    credentials.write_text("machine 127.0.0.1 login fixture-user password fixture-value\n")
+    credentials.chmod(0o600)
+    monkeypatch.setenv("NETRC", str(credentials))
+    monkeypatch.setenv("no_proxy", "127.0.0.1")
+    monkeypatch.setattr(log_forwarder, "USE_REQUESTS", True)
+    monkeypatch.setattr(log_forwarder, "LOKI_URL", f"http://127.0.0.1:{original.server_port}/loki")
+    try:
+        assert not log_forwarder.push_to_loki({"streams": []})
+        assert len(original_headers) == 1
+        assert original_headers[0].startswith("Basic ")
+        assert redirected == []
+    finally:
+        for server, worker in zip((original, other), workers, strict=True):
+            server.shutdown()
+            server.server_close()
+            worker.join(timeout=2)

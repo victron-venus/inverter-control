@@ -4,13 +4,16 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "inverter-control"
-version = "1.23.4"
+version = "1.23.11"
 description = "Grid-zero feed-in control for Victron system"
 readme = "README.md"
-requires-python = ">=3.11"
+requires-python = ">=3.12,<3.13"
 dependencies = [
-    "requests>=2.31",
+    "requests>=2.34.2",
+    "certifi>=2026.10.19",
+    "idna>=3.15",
     "paho-mqtt>=2.0.0",
+    "cryptography>=50.0.2",
 ]
 
 [project.optional-dependencies]
@@ -18,9 +21,12 @@ dev = [
     "ruff>=0.5.0",
     "pytest>=8.4.2",
     "pytest-cov>=6.2.1",
+    "pyyaml>=6.0.3",
+    "jinja2>=3.1.6",
 ]
 test = [
     "dbus-fast>=2.21.1",
+    "prometheus-client>=0.26.0",
 ]
 
 [tool.pylint.messages_control]
@@ -57,12 +63,11 @@ where = ["."]
 include = ["inverter_control*"]
 
 [tool.ruff]
+target-version = "py312"
 line-length = 100
 
 [tool.ruff.lint]
 ignore = [
-    "E722",  # Do not use bare except
-    "F841",  # Local variable assigned but never used
     "BLE001",  # Do not catch blind exception (hardware control needs broad exception handling)
     "S110",    # try-except-pass (deliberate in watchdog/failsafe paths)
     "EXE001",  # Shebang in non-executable (module files not scripts)
@@ -84,6 +89,22 @@ dev = [
 [tool.pytest.ini_options]
 addopts = "--cov=inverter_control --cov-report=term-missing --cov-fail-under=81"
 
+[tool.coverage.run]
+source = ["."]
+# Test execution is evidence about production code, not production coverage itself.
+omit = [
+    "tests/*", ".github/release-tests/*", ".github/workflow-tests/*",
+    ".venv/*", ".venv-ci/*", "local_config.example.py",
+]
+
+[tool.coverage.report]
+# Include unimported scripts that are outside Python packages.
+include_namespace_packages = true
+# Apply the same boundary to combined or appended data from earlier runs.
+omit = [
+    "tests/*", ".github/release-tests/*", ".github/workflow-tests/*",
+    ".venv/*", ".venv-ci/*", "local_config.example.py",
+]
 
 [tool.bandit.assert_used]
 # Pytest assertions are executable test checks, not production security guards.

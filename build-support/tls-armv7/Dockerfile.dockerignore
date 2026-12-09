@@ -1,0 +1,13 @@
+**
+!build-support/
+!build-support/tls-armv7/
+!build-support/tls-armv7/**
+!scripts/
+!scripts/finalize_tls_bundle.py
+!tests/
+!tests/tls_bundle_probe.py
+!inverter_control/
+!inverter_control/tls_policy.py
+!scripts/build_tls_wheel.py
+!scripts/check_cffi_sanitizer.py
+!tests/fuzz_cffi_sanitized.py

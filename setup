@@ -3,6 +3,14 @@
 # inverter-control SetupHelper compatible setup script
 # Grid-zero feed-in control for Victron inverters with Home Assistant integration
 
+# Package builders must be able to stage files without sourcing live helpers.
+if [ -n "${DESTDIR:-}" ]; then
+    case "${1:-}" in
+        install|uninstall) exec python3 "$(dirname "$0")/install.py" "$1" --destdir "$DESTDIR" ;;
+        *) echo "DESTDIR requires an explicit install or uninstall action" >&2; exit 1 ;;
+    esac
+fi
+
 #### following line incorporates SetupHelper resources into this script
 source "/data/SetupHelper/HelperResources/IncludeHelpers"
 #### end of lines to include helper resources
@@ -28,15 +36,53 @@ fi
 #### install
 if [ "$scriptAction" == 'INSTALL' ]; then
     logMessage "Installing $packageName"
+    PYTHON="$(python3 -I -B "$scriptDir/runtime_python.py")" || exit $?
 
-    # Use one installer for PackageManager, local updates and webhook releases.
-    # The package directory may be the source; update.sh handles that safely.
-    mkdir -p "$installDir"
-    if [ -f "/data/setupOptions/$packageName/local_config.py" ]; then
-        cp "/data/setupOptions/$packageName/local_config.py" "$installDir/" || exit $?
-        logMessage "Using local_config.py from setupOptions"
+    # Optional PackageManager setting. Absence defers to local_config.py;
+    # presence explicitly overrides that flag and survives package upgrades.
+    backupOption="/data/setupOptions/$packageName/use_grid_submeter_as_backup"
+    if [ -f "$backupOption" ]; then
+        backupValue=$(tr '[:upper:]' '[:lower:]' < "$backupOption" | sed 's/^[[:space:]]*//;s/[[:space:]]*$//')
+        case "$backupValue" in
+            true|false|1|0) ;;
+            *) echo "ERROR: $backupOption must contain true or false" >&2; exit 1 ;;
+        esac
     fi
-    sh "$scriptDir/update.sh" "$installDir" || exit $?
+    if [ -t 0 ] && [ "$userInteraction" = true ]; then
+        echo "Use the configured grid submeter when the primary meter is unavailable?"
+        read -r -p "Enter true/false, or leave blank to keep the current setting: " backupAnswer
+        case "$backupAnswer" in
+            true|false)
+                mkdir -p "$(dirname "$backupOption")" || exit $?
+                printf '%s\n' "$backupAnswer" > "$backupOption" || exit $?
+                ;;
+            '') ;;
+            *) echo "ERROR: expected true or false" >&2; exit 1 ;;
+        esac
+    fi
+
+    tariffOption="/data/setupOptions/$packageName/electricity-tariff.json"
+    if [ -t 0 ] && [ "$userInteraction" = true ]; then
+        read -r -p "Configure electricity prices, seasons and billing day now? [y/N]: " tariffAnswer
+        case "$tariffAnswer" in
+            y|Y|yes) "$PYTHON" "$scriptDir/inverter_control/tariff.py" --interactive --install || exit $? ;;
+            n|N|no|'') ;;
+            *) echo "ERROR: expected y or n" >&2; exit 1 ;;
+        esac
+    fi
+    if [ -f "$tariffOption" ]; then
+        "$PYTHON" "$scriptDir/inverter_control/tariff.py" --stdin --check < "$tariffOption" || exit $?
+    fi
+
+    # The shared updater validates the effective configuration and prompts for
+    # power limits before replacing local_config.py or stopping the controller.
+    # Automatic PackageManager runs never prompt, even when launched in a TTY.
+    configurePowerLimits=0
+    if [ -t 0 ] && [ "$userInteraction" = true ]; then
+        configurePowerLimits=1
+    fi
+    USE_SETUP_CONFIG=1 CONFIGURE_POWER_LIMITS="$configurePowerLimits" \
+        sh "$scriptDir/update.sh" "$installDir" || exit $?
 
 fi
 
@@ -50,7 +96,12 @@ if [ "$scriptAction" == 'UNINSTALL' ]; then
         rm -f "/service/$name"
     done
     if [ -f /data/rc.local ]; then
-        sed -i '/# === inverter-control.*persistence ===/,/# === end inverter-control ===/d' /data/rc.local
+        rcTemp=$(mktemp /data/.inverter-control-uninstall.XXXXXX) || exit $?
+        sed '/# === inverter-control.*persistence ===/,/# === end inverter-control ===/d' \
+            /data/rc.local > "$rcTemp" && cat "$rcTemp" > /data/rc.local
+        rcStatus=$?
+        rm -f "$rcTemp"
+        [ "$rcStatus" -eq 0 ] || exit "$rcStatus"
     fi
     # Retain configuration, certificates and persisted data for explicit cleanup.
     removeDbusSettings \

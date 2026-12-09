@@ -1,6 +1,7 @@
 """Grid loss, source identity and deterministic control/failsafe regressions."""
 
 import threading
+import time
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
@@ -51,6 +52,9 @@ def make_victron():
     ):
         v = VictronDBus(test_mode=True)
     v._native = MagicMock()
+    v._native.get_values_connected.side_effect = lambda service, timeout: v._native.get_values(
+        service
+    )
     v._signal_paths_subscribed = True
     v._shunt_service = "com.victronenergy.battery.shunt"
     seed(v._grid_telemetry)
@@ -141,6 +145,26 @@ def test_explicit_startup_contract_rejects_native_fallback_before_meter_seen():
     assert not grid.snapshot()["_grid_valid"]
     seed(grid)
     assert grid.snapshot()["_grid_valid"]
+
+
+def test_pinned_two_phase_contract_reports_a_dropped_phase_as_decreased():
+    grid = GridTelemetry(40, expected_service=METER, expected_phases=2)
+    seed(grid)
+    assert grid.snapshot()["_grid_valid"]
+    seed(grid, fields(phases=1, l2=None), declared=2)
+    assert not grid.snapshot()["_grid_valid"]
+    assert "decreased" in grid.snapshot()["_grid_invalid_reason"]
+
+
+def test_control_services_retry_quickly_after_failures():
+    v = make_victron()
+    for _ in range(8):
+        v._record_service_failure(METER)
+    assert v._service_backoff_until[METER] - time.time() <= v.CONTROL_CRITICAL_BACKOFF_MAX + 0.1
+    for _ in range(4):
+        v._record_service_failure("com.victronenergy.tank.tank21")
+    assert not v._service_healthy("com.victronenergy.tank.tank21")
+    assert v._service_backoff_until["com.victronenergy.tank.tank21"] - time.time() >= 9.0
 
 
 def test_meter_disconnect_invalidates_even_when_system_power_is_numeric():
@@ -292,7 +316,7 @@ def _control_fixture():
     controller.calculate_setpoint = MagicMock(return_value=(-400, ""))
     controller.handle_minimize_charging = MagicMock()
     controller.update_state = MagicMock()
-    controller.get_boolean = MagicMock(return_value=False)
+    controller.get_control_flag = MagicMock(return_value=False)
     controller._watchdog = HardwareWatchdog(victron, timeout_seconds=30, get_setpoint=lambda: -500)
     controller._watchdog._last_dbus_update = 100.0
     controller._watchdog._last_setpoint_update = 100.0

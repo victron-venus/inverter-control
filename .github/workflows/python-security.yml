@@ -1,0 +1,48 @@
+name: Python Security Scan
+
+on:
+  push:
+    branches: [main]
+  schedule:
+    - cron: '35 7 * * 2'
+  workflow_dispatch: {}
+permissions:
+  contents: read
+
+jobs:
+  python-security:
+    name: Python Security
+    runs-on: ${{ fromJSON((vars.CI_RUNNER_MODE == 'self-hosted' || vars.CI_RUNNER_MODE == 'k3s') && ((github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository) || (contains(fromJSON('["push","schedule","workflow_dispatch"]'), github.event_name) && github.ref == format('refs/heads/{0}', github.event.repository.default_branch))) && (vars.CI_RUNNER_LABELS || '[]') || '["ubuntu-latest"]') }}
+    permissions:
+      security-events: write
+      contents: read
+
+    steps:
+      - name: Harden the runner (Audit all outbound calls)
+        uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab # v2.24.0
+        with:
+          egress-policy: audit
+
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Set up Python
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: '3.12.13'
+
+      - name: Install security tools
+        run: |
+          python3 -m pip install --require-hashes --only-binary=:all: -r .github/requirements-bandit.txt
+
+      - name: Scan all Python sources and enforce every Bandit finding
+        id: scan
+        run: python3 scripts/run_bandit.py
+
+      - name: Upload Bandit results
+        if: always() && hashFiles('bandit-results.sarif') != ''
+        uses: github/codeql-action/upload-sarif@915412ff23e8b7659517e607487dbeae018f2934 # v4.39.5
+        with:
+          sarif_file: bandit-results.sarif
+          category: python-bandit
+    timeout-minutes: 30

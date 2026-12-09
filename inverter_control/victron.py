@@ -7,17 +7,36 @@ Fast D-Bus access for grid control and monitoring
 import json
 import logging
 import math
+import os
 import re
-import subprocess
+
+# Subprocess calls below use argument vectors with shell=False.
+import subprocess  # nosec B404
 import threading
 import time
+from collections import deque
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta
 from typing import Any
 from zoneinfo import ZoneInfo
 
-from .config import GRID_EXPECTED_PHASES, GRID_EXPECTED_SERVICE, INVERTER_STATES, USE_NATIVE_DBUS
-from .dbus_native import NativeDbusClient
+from .config import (
+    GRID_BACKUP_CONTROL_MAX_AGE_SECONDS,
+    GRID_BACKUP_MAX_AGE_SECONDS,
+    GRID_BACKUP_RECOVERY_SECONDS,
+    GRID_BACKUP_SERVICE,
+    GRID_EXPECTED_PHASES,
+    GRID_EXPECTED_SERVICE,
+    INVERTER_STATES,
+    USE_GRID_SUBMETER_AS_BACKUP,
+    USE_NATIVE_DBUS,
+)
+from .control_flags import CONTROL_FLAG_KEYS
+from .dbus import VUE_RETRY_INITIAL_SECONDS, VUE_RETRY_MAX_SECONDS
+from .dbus_native import SLOW_SET_TIMING_MS, NativeDbusClient
+from .grid_backup import GridBackup, parse_backup_snapshot
+from .grid_energy import STATE_FILE as GRID_ENERGY_STATE_FILE
+from .grid_energy import GridEnergyLedger, parse_energy_snapshot, parse_meter_source
 from .grid_telemetry import (
     GRID_PATHS,
     GridTelemetry,
@@ -29,34 +48,27 @@ from .victron_parse import (
     parse_shunt_data_output,
     parse_system_data_output,
 )
+from .write_diagnostics import WriteDiagnostics
 
 logger = logging.getLogger("inverter-control")
 
 # D-Bus path constants
+CONNECTED_PATH = "/Connected"
 DC_CURRENT_PATH = "/Dc/0/Current"
 SETTINGS_SERVICE = "com.victronenergy.settings"
+TIME_ZONE_PATH = "/Settings/System/TimeZone"
 _SETTINGS_PREFIX = "/Settings/"
 HUB4_MODE_PATH = f"{_SETTINGS_PREFIX}CGwacs/Hub4Mode"
 TOU_START_SETTING = "/Settings/InverterControl/TouExpensiveStartHour"
 TOU_END_SETTING = "/Settings/InverterControl/TouExpensiveEndHour"
-
-# Control flags persisted like TOU hours (0/1). Venus mqtt-bridge then exposes
-# N/<portal>/settings/.../Settings/InverterControl/<Name>
-CONTROL_FLAG_KEYS = (
-    "only_charging",
-    "no_feed",
-    "house_support",
-    "charge_battery",
-    "do_not_supply_charger",
-    "set_limit_to_ev_charger",
-    "minimize_charging",
-)
 
 
 def _control_flag_setting_name(key: str) -> str:
     return "".join(part.capitalize() for part in key.split("_"))
 
 
+# Mirror daemon flags for Venus UI / MQTT. Startup deliberately resets them;
+# Settings values do not restore or control the daemon's in-process state.
 CONTROL_FLAG_SETTINGS = {
     key: f"/Settings/InverterControl/{_control_flag_setting_name(key)}" for key in CONTROL_FLAG_KEYS
 }
@@ -110,6 +122,7 @@ SHUNT_SIGNAL_PATHS = {
 # the cached dict can hold only a subset briefly at startup; get_system_data
 # merges over these defaults so a partial cache never KeyErrors.
 _SYSTEM_DATA_KEYS = frozenset({"g1", "g2", "gt", "t1", "t2", "tt", "bv", "bc", "bp"})
+SHUNT_READ_MAX_AGE = 70.0  # two 30s reconciliation opportunities plus margin
 # MPPT chargers, PV inverters and Vue acloads are signal-driven too;
 # their single-value reads remain only as a slow reconciliation pass.
 MPPT_SIGNAL_PATHS = {
@@ -141,9 +154,9 @@ class VictronDBus:
     """
     Fast D-Bus interface for Victron system.
 
-    Get/Set go through a persistent dbus_fast connection (see dbus_native)
-    with dbus-send subprocess fallback; background telemetry rides the same
-    connection via change signals plus a slow native-first reconcile pass.
+    Reads/signals and writes use separate persistent dbus_fast connections
+    and event loops, with the same confirmed dbus-send fallback. Telemetry
+    callbacks and reconciliation cannot queue work on the writer's loop.
     """
 
     # Total dbus-send invocations (perf metric; class default covers
@@ -167,6 +180,9 @@ class VictronDBus:
     SERVICE_FAIL_THRESHOLD = 3  # Consecutive failures before backing off
     SERVICE_BACKOFF_BASE = 10.0  # Initial backoff: 10s
     SERVICE_BACKOFF_MAX = 300.0  # Max backoff: 5 minutes
+    # The system aggregate and the grid meter gate every control cycle; a long
+    # exponential backoff there keeps the controller blind after recovery.
+    CONTROL_CRITICAL_BACKOFF_MAX = 2.0
     SERVICE_PROBE_INTERVAL = 30.0  # How often to probe backed-off services
 
     def __init__(self, test_mode: bool = False):
@@ -179,9 +195,14 @@ class VictronDBus:
         self._last_success_time: float = 0
         self._last_rescan_time: float = 0  # Cooldown tracker for error-triggered rescans
         self._dbus_lock = threading.Lock()
+        self._shunt_lock = threading.RLock()
+        self._shunt_generation = 0
         # Setpoint writes get their own lock so a telemetry read holding
         # _dbus_lock can never delay the control-loop write path.
         self._set_lock = threading.Lock()
+        self.write_diagnostics = WriteDiagnostics()
+        self._write_lock_timings = deque(maxlen=64)
+        self._write_lock_timings_lock = threading.Lock()
         # Serializes background service discovery (startup, NameOwnerChanged on
         # the native signal thread, and the poll-thread rescan can otherwise
         # run overlapping `dbus -y` subprocesses and race the service maps).
@@ -189,8 +210,10 @@ class VictronDBus:
         self._discovery_requested = threading.Event()
         # Persistent native D-Bus connection (None in test mode / disabled)
         self._native: NativeDbusClient | None = None
+        self._native_write: NativeDbusClient | None = None
         # ESS mode rarely changes; cache it so the per-cycle dashboard read
         # doesn't cost 2 D-Bus roundtrips every loop.
+        self._ess_selection_lock = threading.RLock()
         self._ess_mode_cache: dict[str, Any] | None = None
         self._ess_mode_cache_time: float = 0.0
         # Cache of discovered cell counts per chain service, so we don't probe
@@ -209,10 +232,8 @@ class VictronDBus:
         # Cache for battery chain SoC
         self._cached_battery_chain_socs: list = []
         self._last_battery_chain_soc_time: float = 0.0
-        # Last known-good SoC per chain service, retained so a transient read
-        # failure (e.g. mqtt_chain1 unresponsive, 2026-08-27) never collapses a
-        # live chain to a fake 0.0% that DVCC/control would act on.
-        self._last_known_chain_soc: dict[str, float] = {}
+        self._timestamped_battery_sources: set[str] = set()
+        self._complete_battery_sources: set[str] = set()
         # Cache for inverter state
         self._cached_inverter_state: tuple[int, str] = (0, "Unknown")
         self._last_inverter_state_time: float = 0.0
@@ -221,6 +242,10 @@ class VictronDBus:
         self._acload_services: list = []
         self._acload_names: dict[str, str] = {}
         self._acload_powers_by_service: dict[str, float] = {}
+        self._acload_retry_state: dict[str, tuple[float, float]] = {}
+        self._acload_signal_generation: dict[str, int] = {}
+        # Only protects short cache/retry updates, never D-Bus I/O or control writes.
+        self._acload_lock = threading.Lock()
         self._last_acload_time: float = 0.0
         # Cache for discovered PV inverter services
         self._pv_inverter_services: list = []
@@ -251,6 +276,13 @@ class VictronDBus:
         # Venus OS system clock runs UTC; user timezone lives in localsettings,
         # read lazily on first _local_today() (localsettings may lag at boot).
         self._tz_name: str = ""
+        self._grid_energy = GridEnergyLedger(None if test_mode else GRID_ENERGY_STATE_FILE)
+        self._grid_energy_generation = -1
+        self._timezone_subscriptions_ready = False
+        self._next_timezone_subscription_retry = 0.0
+        self._grid_energy_timezone = ""
+        self._grid_energy_timezone_revision = 0
+        self._grid_energy_timezone_lock = threading.RLock()
         self._load_battery_daily_energy()
 
         self._test_mode = test_mode
@@ -264,9 +296,26 @@ class VictronDBus:
             GRID_EXPECTED_SERVICE,
             GRID_EXPECTED_PHASES,
         )
+        self._grid_backup = (
+            GridBackup(
+                GRID_BACKUP_SERVICE,
+                GRID_BACKUP_MAX_AGE_SECONDS,
+                GRID_BACKUP_RECOVERY_SECONDS,
+                enabled=USE_GRID_SUBMETER_AS_BACKUP,
+                control_max_age=GRID_BACKUP_CONTROL_MAX_AGE_SECONDS,
+            )
+            if GRID_BACKUP_SERVICE
+            else None
+        )
+        self._next_backup_poll = 0.0
 
         if not test_mode and USE_NATIVE_DBUS:
             self._native = NativeDbusClient()
+            # No telemetry subscriptions or reseeding hook on the writer.
+            # Separate locks alone cannot isolate work on a shared event loop.
+            self._native_write = NativeDbusClient(
+                observe_write_send=True, write_diagnostics=self.write_diagnostics
+            )
             # Set up NameOwnerChanged handler for service discovery
             self._native.add_name_owner_handler(self._on_name_owner_changed)
 
@@ -274,6 +323,7 @@ class VictronDBus:
         self._signal_paths_subscribed = False
         self._signal_handler_attached = False
         self._last_signal_reconcile = 0.0
+        self._next_grid_retry: float | None = None
         self._last_signal_setup_try = 0.0
         self._last_signal_ok_monotonic: float | None = None
         self._next_unhealthy_poll = 0.0
@@ -283,6 +333,8 @@ class VictronDBus:
         self._poll_stop_event = threading.Event()
         self._poll_interval = 0.2  # Poll at 5Hz, faster than control loop (3Hz)
         self._system_data: dict[str, Any] = {}  # Populated by background polling
+        self._shunt_read_times: dict[str, float] = {}
+        self._shunt_connected: bool | None = None
         if not test_mode:
             self._start_background_polling()
 
@@ -294,6 +346,7 @@ class VictronDBus:
             (SYSTEM_SERVICE, path) for path in dict.fromkeys((*SYSTEM_SIGNAL_PATHS, *GRID_PATHS))
         ]
         if self._shunt_service:
+            targets.append((self._shunt_service, CONNECTED_PATH))
             targets.extend((self._shunt_service, path) for path in SHUNT_SIGNAL_PATHS)
         if self._vebus_service:
             targets.append((self._vebus_service, VEBUS_STATE_PATH))
@@ -327,12 +380,14 @@ class VictronDBus:
             subscribed.append(self._native.subscribe_service_items(self._shunt_service))
         if self._vebus_service:
             # vebus is a C++ service; arm both signal shapes for it
-            subscribed.append(self._native.subscribe_service_items(self._vebus_service))
-            subscribed.append(self._native.subscribe_busitem(self._vebus_service, VEBUS_STATE_PATH))
-            subscribed.append(
-                self._native.subscribe_busitem(self._vebus_service, VEBUS_INV_POWER_PATH)
+            subscribed.extend(
+                [
+                    self._native.subscribe_service_items(self._vebus_service),
+                    self._native.subscribe_busitem(self._vebus_service, VEBUS_STATE_PATH),
+                    self._native.subscribe_busitem(self._vebus_service, VEBUS_INV_POWER_PATH),
+                ]
             )
-        # Discovered services (solarcharger C++, tasmota-pv/acload velib-python)
+        # Discovered services (solarcharger C++, pvinverter/acload velib-python)
         for service in (*self._mppt_services, *self._pv_inverter_services, *self._acload_services):
             subscribed.append(self._native.subscribe_service_items(service))
         self._set_signals_healthy(all(subscribed))
@@ -345,14 +400,63 @@ class VictronDBus:
 
         self._seed_fast_values()
 
+    def _set_grid_energy_timezone(self, raw, *, revision=None):
+        """Update display trust without changing the legacy control/battery timezone cache."""
+        with self._grid_energy_timezone_lock:
+            if revision is not None and revision != self._grid_energy_timezone_revision:
+                return  # A newer signal/owner change wins over an in-flight settings read.
+            self._grid_energy_timezone_revision += 1
+            name = raw if isinstance(raw, str) else ""
+            old = self._grid_energy_timezone
+            self._grid_energy_timezone = name
+            if name != old or not name:
+                reason = "timezone_changed" if old else "awaiting_meter"
+                self._grid_energy.invalidate(
+                    reason if name else "timezone_unavailable",
+                    reset=bool(old and name and old != name),
+                )
+
+    def _maintain_timezone_subscriptions(self):
+        """Bounded display-worker repair; never invoked by the grid poll/control path."""
+        if self._native is not None and not self._native.optional_subscriptions_healthy():
+            self._timezone_subscriptions_ready = False
+            self._set_grid_energy_timezone(None)
+        now = time.monotonic()
+        if now < self._next_timezone_subscription_retry:
+            return
+        if (
+            self._native is not None
+            and self._timezone_subscriptions_ready
+            and self._grid_energy_timezone
+        ):
+            return
+        self._next_timezone_subscription_retry = now + (
+            SIGNAL_SETUP_RETRY_INTERVAL if self._native is not None else 60.0
+        )
+        if self._native is not None:
+            bulk = self._native.subscribe_service_items(SETTINGS_SERVICE, required=False)
+            item = self._native.subscribe_busitem(SETTINGS_SERVICE, TIME_ZONE_PATH, required=False)
+            if not (bulk and item):
+                return
+            self._timezone_subscriptions_ready = True
+        revision = self._grid_energy_timezone_revision
+        raw = (
+            self._native.get_value_connected(SETTINGS_SERVICE, TIME_ZONE_PATH, timeout=0.25)
+            if self._native is not None
+            else self._dbus_get(SETTINGS_SERVICE, TIME_ZONE_PATH)
+        )
+        self._set_grid_energy_timezone(raw, revision=revision)
+
     def _seed_fast_values(self):
         """Fetch current values for all subscribed paths (initial/reconnect)."""
         if self._native is None:
             return
+        # A reconnect can miss a display timezone change; its worker reseeds.
+        self._set_grid_energy_timezone(None)
         generation = self._grid_telemetry.generation
         grid_fields = self._native.get_values(SYSTEM_SERVICE)
         if isinstance(grid_fields, dict):
-            applied_generation = self._grid_telemetry.replace(grid_fields, generation)
+            applied_generation = self._replace_grid_snapshot(grid_fields, generation)
             if applied_generation is not None:
                 self._system_data["_last_update"] = time.time()
                 meter = self._grid_telemetry.selected_meter()
@@ -360,11 +464,10 @@ class VictronDBus:
                     self._set_signals_healthy(False)
                 self._refresh_grid_meter(applied_generation)
         elif generation == self._grid_telemetry.generation:
-            self._grid_telemetry.unavailable("System grid snapshot unavailable")
+            self._invalidate_grid_snapshot(generation, "System grid snapshot unavailable")
+        self._schedule_grid_retry()
         for service, path in self._fast_targets():
-            if service == SYSTEM_SERVICE and path in GRID_PATHS:
-                continue
-            self._apply_fast_value(service, path, self._native.get_value(service, path))
+            self._seed_fast_target(service, path)
         self._last_signal_reconcile = time.monotonic()
 
     def _signals_healthy(self) -> bool:
@@ -378,6 +481,66 @@ class VictronDBus:
     def is_signals_healthy(self) -> bool:
         """Public view of fast-signal path health (for perf telemetry)."""
         return self._signals_healthy()
+
+    def drain_write_timings(self) -> list[dict]:
+        """Collect bounded diagnostics without reading or controlling devices."""
+        samples = (
+            list(self._native_write.drain_write_timings()) if self._native_write is not None else []
+        )
+        with self._write_lock_timings_lock:
+            samples.extend(self._write_lock_timings)
+            self._write_lock_timings.clear()
+        return samples
+
+    def drain_write_diagnostics(self) -> list[dict]:
+        return self.write_diagnostics.drain()
+
+    def _record_write_diagnostic(self, event, **context) -> None:
+        try:
+            self.write_diagnostics.record(event, **context)
+        # Optional diagnostics must never interrupt hardware control or recovery.
+        except Exception:  # nosec B110
+            # Optional evidence cannot replace transport results or exceptions.
+            pass
+
+    def _record_write_lock_timing(self, requested: float, acquired: float) -> None:
+        wait_ms = (acquired - requested) * 1000.0
+        if wait_ms < SLOW_SET_TIMING_MS:
+            return
+        sample = {
+            "phase": "write_lock",
+            "clock": "monotonic",
+            "pid": os.getpid(),
+            "caller_native_tid": threading.get_native_id(),
+            "anchors": {"lock_requested_at": requested, "lock_acquired_at": acquired},
+            "lock_wait_ms": round(wait_ms, 3),
+        }
+        # The performance worker may be descheduled while draining. Never
+        # delay a control write for optional diagnostics; losing a sample is OK.
+        if not self._write_lock_timings_lock.acquire(blocking=False):
+            return
+        try:
+            self._write_lock_timings.append(sample)
+        finally:
+            self._write_lock_timings_lock.release()
+
+    def request_stop(self) -> None:
+        self._poll_stop_event.set()
+
+    def stop_polling(self, timeout: float = 1.0) -> bool:
+        self.request_stop()
+        if self._poll_thread:
+            self._poll_thread.join(timeout=max(0.0, timeout))
+        return self._poll_thread is None or not self._poll_thread.is_alive()
+
+    def close(self, timeout: float = 1.0) -> bool:
+        """Confirm polling stopped and native close requested, not loop exit."""
+        if not self.stop_polling(timeout=timeout):
+            return False
+        for client in (self._native_write, self._native):
+            if client is not None:
+                client.close()
+        return True
 
     def _set_signals_healthy(self, value: bool) -> None:
         """Update subscription flag; log each healthy<->unhealthy flip once."""
@@ -402,14 +565,13 @@ class VictronDBus:
         SmartShunt's bank truth — a path-only route let them overwrite bp/bc/bv
         every snapshot and made battery power flicker between two realities.
         """
-        meter_updated = False
-        if service == SYSTEM_SERVICE and path in GRID_PATHS:
-            old_meter = self._grid_telemetry.selected_meter()
-            self._grid_telemetry.update(path, raw)
-            if self._grid_telemetry.selected_meter() != old_meter:
-                self._discovery_requested.set()
-        else:
-            meter_updated = self._grid_telemetry.update_meter(service, path, raw)
+        if service == SETTINGS_SERVICE and path == TIME_ZONE_PATH:
+            self._set_grid_energy_timezone(raw)
+            return
+        with self._shunt_lock:
+            if self._apply_shunt_value_locked(service, path, raw):
+                return
+        meter_updated = self._update_grid_fast_value(service, path, raw)
         if raw is None or meter_updated:
             return
         if service == SYSTEM_SERVICE:
@@ -417,12 +579,7 @@ class VictronDBus:
         elif service is not None and service == self._shunt_service:
             key = SHUNT_SIGNAL_PATHS.get(path)
         elif service is not None and service == self._vebus_service:
-            if path == VEBUS_STATE_PATH:
-                code = int(float(raw))
-                self._cached_inverter_state = (code, INVERTER_STATES.get(code, f"? ({code})"))
-                self._last_inverter_state_time = time.time()
-            elif path == VEBUS_INV_POWER_PATH:
-                self._system_data["inv_power"] = int(float(raw))
+            self._apply_vebus_fast_value(path, raw)
             # Observed traffic proves the signal path alive; see _poll_all.
             self._last_signal_ok_monotonic = time.monotonic()
             return
@@ -435,6 +592,73 @@ class VictronDBus:
             return  # unknown sender: not a subscribed fast input, ignore
         if key is None:
             return
+        self._apply_numeric_system_value(key, raw)
+
+    def _seed_fast_target(self, service: str, path: str) -> None:
+        """Apply a seed only while its SmartShunt generation is still current."""
+        if service == SYSTEM_SERVICE and path in GRID_PATHS:
+            return
+        token = self._shunt_token() if service == self._shunt_service else None
+        raw = self._native.get_value(service, path)
+        if token is None:
+            self._apply_fast_value(service, path, raw)
+        else:
+            with self._shunt_lock:
+                if token == self._shunt_token():
+                    self._apply_fast_value(service, path, raw)
+
+    def _apply_shunt_value_locked(self, service, path, raw) -> bool:
+        """Apply SmartShunt readings while the caller holds the observation lock."""
+        if service is None or service != self._shunt_service:
+            return False
+        if path == CONNECTED_PATH:
+            self._shunt_generation += 1
+            self._shunt_connected = self._optional_float(raw) == 1
+            if not self._shunt_connected:
+                self._clear_shunt_data()
+            return True
+        key = SHUNT_SIGNAL_PATHS.get(path)
+        if key:
+            self._shunt_generation += 1
+            if self._shunt_connected is False:
+                return True
+            value = self._optional_float(raw)
+            if key == "bv" and value is not None and value <= 0:
+                value = None
+            self._system_data[key] = round(value) if key == "bp" and value is not None else value
+            self._shunt_read_times[key] = time.monotonic()
+            self._system_data["_last_update"] = time.time()
+            self._last_signal_ok_monotonic = time.monotonic()
+            return True
+        return False
+
+    def _update_grid_fast_value(self, service, path, raw) -> bool:
+        """Update grid data and energy validity under the existing timezone lock."""
+        meter_updated = False
+        with self._grid_energy_timezone_lock:
+            generation = self._grid_telemetry.generation
+            if service == SYSTEM_SERVICE and path in GRID_PATHS:
+                old_meter = self._grid_telemetry.selected_meter()
+                self._grid_telemetry.update(path, raw)
+                if self._grid_telemetry.selected_meter() != old_meter:
+                    self._discovery_requested.set()
+            else:
+                meter_updated = self._grid_telemetry.update_meter(service, path, raw)
+            if self._grid_telemetry.generation != generation:
+                self._grid_energy.invalidate()
+        return meter_updated
+
+    def _apply_vebus_fast_value(self, path: str, raw) -> None:
+        """Update the inverter cache from one recognized VE.Bus path."""
+        if path == VEBUS_STATE_PATH:
+            code = int(float(raw))
+            self._cached_inverter_state = (code, INVERTER_STATES.get(code, f"? ({code})"))
+            self._last_inverter_state_time = time.time()
+        elif path == VEBUS_INV_POWER_PATH:
+            self._system_data["inv_power"] = int(float(raw))
+
+    def _apply_numeric_system_value(self, key: str, raw) -> None:
+        """Store a numeric system reading and refresh its derived totals."""
         # Observed traffic proves the signal path alive; see _poll_all.
         self._last_signal_ok_monotonic = time.monotonic()
         now = time.time()
@@ -453,17 +677,130 @@ class VictronDBus:
         except (ValueError, TypeError):
             pass  # non-numeric payload (e.g. NULL variant); next event fixes it
 
+    def _battery_observation(self, data: dict, key: str, now: float):
+        """Normalize one reading without changing the aggregate availability reason."""
+        value = self._optional_float(data.get(key))
+        observed = self._shunt_read_times.get(key)
+        age = now - observed if observed is not None else None
+        stale = age is not None and not 0 <= age <= SHUNT_READ_MAX_AGE
+        if stale:
+            value = None
+        if key == "bv" and value is not None and value <= 0:
+            value = None
+        return value, age, stale
+
+    def _cached_system_snapshot(self) -> dict[str, Any]:
+        """Pair cached readings with their current battery and grid validity."""
+        # The signal path can update _system_data one key at a time, so on
+        # the very first cycle the cached dict may hold only a subset of
+        # keys. Merge over full defaults so hot-path consumers (which index
+        # g1/g2/t1/t2/gt/tt/bv/bc/bp directly) never KeyError on startup.
+        data = dict(self._system_data)
+        for k in _SYSTEM_DATA_KEYS:
+            data.setdefault(k, None if k in SHUNT_SIGNAL_PATHS.values() else 0)
+        self._merge_battery_status(data)
+        self._merge_grid_status(data)
+        return data
+
+    def _ess_mode_description(self, hub4_mode, bl_state) -> tuple[str, bool]:
+        """Describe the observed ESS profile without issuing additional reads."""
+        if hub4_mode == 3:
+            mode_name = "External control"
+            is_external = True
+        elif hub4_mode in (1, 2):
+            is_external = False
+            if bl_state in (0, 10, 11, 12):
+                mode_name = "Optimized without BatteryLife"
+            elif bl_state == 9:
+                mode_name = "Keep batteries charged"
+            elif bl_state in range(1, 9):
+                mode_name = "Optimized (BatteryLife)"
+            else:
+                mode_name = "Unknown ESS profile"
+        else:
+            mode_name = f"Unknown ({hub4_mode})"
+            is_external = False
+
+        return mode_name, is_external
+
+    def _ess_mode_writes(self, mode: str, battery_life_path: str) -> list[tuple[str, str, int]]:
+        """Validate and plan ESS writes while the selection lock is held."""
+        if mode in ("off", "on"):
+            service = self._vebus_service
+            if not service or self._dbus_get(service, "/ModeIsAdjustable") != "1":
+                raise RuntimeError("Inverter switch is unavailable or not adjustable")
+            writes = [(service, "/Mode", 4 if mode == "off" else 3)]
+        else:
+            raw = self._dbus_get(SETTINGS_SERVICE, HUB4_MODE_PATH)
+            if raw not in ("1", "2", "3"):
+                raise RuntimeError("Current ESS settings are unavailable")
+            if mode == "external_control":
+                writes = [(SETTINGS_SERVICE, HUB4_MODE_PATH, 3)]
+            else:
+                value = {
+                    "optimized_with_battery_life": 1,
+                    "optimized_without_battery_life": 10,
+                    "keep_batteries_charged": 9,
+                }[mode]
+                # Preserve phase compensation mode 2 when already selected.
+                # Write the profile first; a rejection must not enable another profile.
+                writes = [
+                    (SETTINGS_SERVICE, battery_life_path, value),
+                    (SETTINGS_SERVICE, HUB4_MODE_PATH, 2 if raw == "2" else 1),
+                ]
+        return writes
+
+    def _query_battery(self, service: str, name: str) -> dict[str, Any]:
+        quality = self._battery_source_status(service)
+        if not quality["available"]:
+            return {
+                "name": name,
+                "voltage": None,
+                "current": None,
+                "power": None,
+                "soc": None,
+                "state": "Unknown",
+                "time_to_go": "",
+                "time_to_go_sec": None,
+                **quality,
+            }
+        current = self._optional_float(self._dbus_get(service, DC_CURRENT_PATH))
+        state = self._battery_state(current)
+        ttg_sec = None
+        # Native-only: these chain/virtual battery services do not export
+        # /TimeToGo, so a dbus-send fallback would fail too — but at 0.5s x
+        # chain under _dbus_lock, causing the update_state tail spikes.
+        ttg_raw = self._dbus_get_native_only(service, "/TimeToGo")
+        if ttg_raw is not None:
+            try:
+                ttg_sec = max(0, int(float(ttg_raw)))
+            except (TypeError, ValueError, OverflowError):
+                ttg_sec = None
+        voltage = self._optional_float(self._dbus_get(service, "/Dc/0/Voltage"))
+        voltage = voltage if voltage is not None and voltage > 0 else None
+        soc = self._optional_float(self._dbus_get(service, "/Soc"))
+        soc = soc if soc is not None and 0 <= soc <= 100 else None
+        if voltage is None or current is None:
+            quality.update(available=False, reason="incomplete")
+        return {
+            "name": name,
+            "voltage": voltage,
+            "current": current,
+            "power": self._optional_float(self._dbus_get(service, "/Dc/0/Power")),
+            "soc": soc,
+            "state": state,
+            "time_to_go": self._format_time_to_go(ttg_sec or 0, state),
+            "time_to_go_sec": ttg_sec,
+            **quality,
+        }
+
     def _apply_group_value(self, service: str | None, path: str, raw: str) -> bool:
         """Route one polled-group reading (MPPT/PV/acload) into its cache.
 
         Returns False for senders outside these groups so the caller ignores
         them; True means routed — even for unparseable payloads, which still
         prove the sender's match rules are alive."""
-        if service is None or (
-            service not in self._mppt_services
-            and service not in self._pv_inverter_services
-            and service not in self._acload_services
-        ):
+        if service is None or not self._known_group_service(service):
             return False
         if service in self._acload_services and path == ACLOAD_NAME_PATH:
             self._acload_names[service] = raw.strip()
@@ -472,27 +809,50 @@ class VictronDBus:
             val = float(raw)
         except (TypeError, ValueError):
             return True  # NULL variant etc.; next event carries a real value
-        now = time.time()
         if service in self._mppt_services and path in MPPT_SIGNAL_PATHS:
-            slot = self._cached_mppt_data.setdefault(
-                f"mppt{self._mppt_services.index(service)}", {"w": 0.0, "a": 0.0}
-            )
-            slot[MPPT_SIGNAL_PATHS[path]] = val
-            self._last_mppt_time = now
+            self._apply_mppt_value(service, path, val)
         elif service in self._pv_inverter_services and path in PV_SIGNAL_PATHS:
-            idx = self._pv_inverter_services.index(service)
-            powers = list(self._cached_pv_powers)
-            while len(powers) <= idx:
-                powers.append(0.0)
-            powers[idx] = val
-            self._cached_pv_powers = powers[: len(self._pv_inverter_services)]
-            self._last_pv_time = now
+            self._apply_pv_value(service, val)
         elif service in self._acload_services and path == AC_POWER_PATH:
-            self._acload_powers_by_service[service] = val
-            self._last_acload_time = now
+            self._apply_acload_value(service, raw, val)
         else:
             return False  # subscribed sender, but a path we don't track
         return True
+
+    def _known_group_service(self, service: str) -> bool:
+        """Whether a sender belongs to one of the polled MPPT/PV/acload groups."""
+        return (
+            service in self._mppt_services
+            or service in self._pv_inverter_services
+            or service in self._acload_services
+        )
+
+    def _apply_mppt_value(self, service: str, path: str, val: float) -> None:
+        slot = self._cached_mppt_data.setdefault(
+            f"mppt{self._mppt_services.index(service)}", {"w": 0.0, "a": 0.0}
+        )
+        slot[MPPT_SIGNAL_PATHS[path]] = val
+        self._last_mppt_time = time.time()
+
+    def _apply_pv_value(self, service: str, val: float) -> None:
+        idx = self._pv_inverter_services.index(service)
+        powers = list(self._cached_pv_powers)
+        while len(powers) <= idx:
+            powers.append(0.0)
+        powers[idx] = val
+        self._cached_pv_powers = powers[: len(self._pv_inverter_services)]
+        self._last_pv_time = time.time()
+
+    def _apply_acload_value(self, service: str, raw, val: float) -> None:
+        if isinstance(raw, bool) or not math.isfinite(val):
+            return
+        with self._acload_lock:
+            self._acload_signal_generation[service] = (
+                self._acload_signal_generation.get(service, 0) + 1
+            )
+            self._acload_powers_by_service[service] = val
+            self._acload_retry_state.pop(service, None)
+            self._last_acload_time = time.time()
 
     def _compose_acload_powers(self) -> dict[str, float]:
         """Named {CustomName: power} view of the per-service acload caches."""
@@ -537,8 +897,9 @@ class VictronDBus:
     def _run_discovery_command(self):
         """Run `dbus -y`; returns the completed process or None on failure."""
         try:
-            return subprocess.run(
-                ["dbus", "-y"],
+            # Repository-controlled argv; no shell interpolation or external command text.
+            return subprocess.run(  # nosec B603
+                ["/usr/bin/dbus", "-y"],
                 capture_output=True,
                 text=True,
                 timeout=self.DISCOVERY_TIMEOUT,
@@ -568,12 +929,16 @@ class VictronDBus:
 
         # The SmartShunt's bus-name suffix (ttyUSB4 today) can change
         # across GX reboots, so match by ProductName, never by instance.
-        self._shunt_service = None
+        selected_shunt = None
         for candidate in battery_candidates:
             if "shunt" in self._read_product_name(candidate).lower():
-                self._shunt_service = candidate
+                selected_shunt = candidate
                 break
-
+        with self._shunt_lock:
+            self._shunt_service = selected_shunt
+            if old_shunt != self._shunt_service:
+                self._clear_shunt_data()
+                self._shunt_connected = None
         self._log_service_changes(old_vebus, old_shunt)
 
     def get_service_names(self) -> tuple[str, ...]:
@@ -669,7 +1034,18 @@ class VictronDBus:
         - A service gains an owner (appears on the bus)
         - A service loses its owner (disappears from the bus)
         """
-        grid_changed = self._grid_telemetry.owner_changed(service_name)
+        with self._shunt_lock:
+            if service_name == self._shunt_service:
+                self._shunt_connected = False
+                self._clear_shunt_data()
+        with self._grid_energy_timezone_lock:
+            grid_changed = self._grid_telemetry.owner_changed(service_name)
+            if grid_changed:
+                self._grid_energy.invalidate()
+        if service_name == SETTINGS_SERVICE:
+            self._set_grid_energy_timezone(None)
+        if self._grid_backup and service_name == self._grid_backup.service:
+            self._grid_backup.invalidate()
         # Only trigger discovery for services we care about
         tracked_services = {
             SYSTEM_SERVICE,
@@ -727,6 +1103,7 @@ class VictronDBus:
 
     def _poll_all(self):
         """Poll all D-Bus data in one pass"""
+        self._poll_grid_backup()
 
         # A healthy-flagged path that has gone silent is lying: match rules
         # can vanish on a daemon restart without any error surfacing. Re-derive
@@ -752,6 +1129,11 @@ class VictronDBus:
                 self._reconcile_pv_power()
                 self._reconcile_acload_power()
                 self._last_signal_reconcile = time.monotonic()
+            elif self._next_grid_retry is not None and time.monotonic() >= self._next_grid_retry:
+                # A failed authoritative read latches grid invalid even while
+                # signals continue. Recover the full snapshot promptly, with
+                # the same service backoff as ordinary reconciliation.
+                self._poll_system_data()
         else:
             if (
                 self._native is not None
@@ -791,6 +1173,30 @@ class VictronDBus:
         self._poll_daily_yields()
         self._poll_battery_daily_energy()
 
+    def _poll_grid_backup(self):
+        """One coherent, bounded submeter read per second, off the control thread."""
+        backup = self._grid_backup
+        if backup is None or time.monotonic() < self._next_backup_poll:
+            return
+        self._next_backup_poll = time.monotonic() + 1.0
+        generation = backup.generation
+        if self._native is not None:
+            fields = self._native.get_items_values(backup.service, timeout=0.5)
+        else:
+            output = self._safe_subprocess(
+                [
+                    "dbus-send",
+                    "--system",
+                    "--print-reply",
+                    f"--dest={backup.service}",
+                    "/",
+                    "com.victronenergy.BusItem.GetItems",
+                ],
+                timeout=0.5,
+            )
+            fields = parse_backup_snapshot(output) if output else None
+        backup.replace(fields, generation)
+
     def _reconcile_groups_if_stale(self):
         """Refresh MPPT/PV/acload/ESS/battery caches in the poll thread when their
         getter cache TTL has lapsed. Keeps the control loop getters pure-cache:
@@ -800,7 +1206,15 @@ class VictronDBus:
             self._reconcile_mppt_data()
         if self._pv_inverter_services and now - self._last_pv_time >= GROUP_CACHE_TTL:
             self._reconcile_pv_power()
-        if self._acload_services and now - self._last_acload_time >= GROUP_CACHE_TTL:
+        # A healthy sibling's signals must not postpone an offline channel's probe.
+        retry_now = time.monotonic()
+        with self._acload_lock:
+            acload_retry_due = any(
+                retry_now >= retry[0] for retry in self._acload_retry_state.values()
+            )
+        if self._acload_services and (
+            now - self._last_acload_time >= GROUP_CACHE_TTL or acload_retry_due
+        ):
             self._reconcile_acload_power()
         if self._ess_mode_cache and now - self._ess_mode_cache_time >= 5.0:
             self._reconcile_ess_mode()
@@ -810,9 +1224,55 @@ class VictronDBus:
             self._reconcile_all_batteries()
 
     def _poll_system_data(self):
-        """Poll system data using tree query"""
+        """Reconcile one coherent snapshot without spawning a CLI on the native path."""
+        self._read_system_snapshot()
+        self._schedule_grid_retry()
+
+    def _schedule_grid_retry(self):
+        """Keep every authoritative-read path eligible for prompt grid recovery."""
+        self._next_grid_retry = (
+            None
+            if self._grid_telemetry.snapshot()["_grid_valid"]
+            else time.monotonic() + UNHEALTHY_POLL_INTERVAL
+        )
+
+    def _replace_grid_snapshot(self, fields, generation):
+        """Record selection gaps immediately, even if no display read occurs between replies."""
+        with self._grid_energy_timezone_lock:
+            previous = self._grid_telemetry.selected_meter_identity()
+            applied = self._grid_telemetry.replace(fields, generation)
+            current = self._grid_telemetry.selected_meter_identity()
+            if applied is not None and (current is None or current != previous):
+                self._grid_energy.invalidate()
+            return applied
+
+    def _invalidate_grid_snapshot(self, generation, reason):
+        """An old failed reply must not invalidate a newer accepted observation."""
+        with self._grid_energy_timezone_lock:
+            if generation == self._grid_telemetry.generation:
+                self._grid_telemetry.unavailable(reason)
+                self._grid_energy.invalidate()
+
+    def _read_system_snapshot(self):
         generation = self._grid_telemetry.generation
-        output = self._safe_subprocess_tracked(
+        fields, deadline = self._native_reconciliation_read(SYSTEM_SERVICE)
+        if fields is not None:
+            parsed = dict.fromkeys(SYSTEM_SIGNAL_PATHS.values(), 0)
+            parsed.update(
+                {
+                    key: int(value)
+                    for key, value in self._snapshot_numbers(fields, SYSTEM_SIGNAL_PATHS).items()
+                }
+            )
+            parsed["gt"] = parsed["g1"] + parsed["g2"]
+            parsed["tt"] = parsed["t1"] + parsed["t2"]
+            applied_generation = self._replace_grid_snapshot(fields, generation)
+            if applied_generation is not None:
+                self._refresh_grid_meter(applied_generation)
+            self._system_data.update(parsed)
+            self._system_data["_last_update"] = time.time()
+            return
+        output = self._reconciliation_fallback(
             [
                 "dbus-send",
                 "--system",
@@ -822,17 +1282,17 @@ class VictronDBus:
                 GET_VALUE_METHOD,
             ],
             service=SYSTEM_SERVICE,
-            timeout=0.5,
+            deadline=deadline,
         )
         if output:
             self._parse_system_data(output, generation)
         elif generation == self._grid_telemetry.generation:
-            self._grid_telemetry.unavailable("System grid read unavailable")
+            self._invalidate_grid_snapshot(generation, "System grid read unavailable")
 
     def _parse_system_data(self, output: str, generation: int | None = None):
         """Parse system data from tree query output using shared parser"""
         parsed = parse_system_data_output(output)
-        applied_generation = self._grid_telemetry.replace(parse_grid_snapshot(output), generation)
+        applied_generation = self._replace_grid_snapshot(parse_grid_snapshot(output), generation)
         if applied_generation is not None:
             self._refresh_grid_meter(applied_generation)
         self._system_data.update(parsed)
@@ -842,10 +1302,13 @@ class VictronDBus:
         """Revalidate the selected external meter without using inverter input flags."""
         meter = self._grid_telemetry.selected_meter()
         if not meter:
+            with self._grid_energy_timezone_lock:
+                if generation == self._grid_telemetry.generation:
+                    self._grid_energy.invalidate()
             return
-        fields = self._native.get_values(meter) if self._native is not None else None
+        fields, deadline = self._native_reconciliation_read(meter)
         if not isinstance(fields, dict):
-            output = self._safe_subprocess_tracked(
+            output = self._reconciliation_fallback(
                 [
                     "dbus-send",
                     "--system",
@@ -855,30 +1318,187 @@ class VictronDBus:
                     GET_VALUE_METHOD,
                 ],
                 service=meter,
-                timeout=0.5,
+                deadline=deadline,
             )
-            fields = parse_grid_meter_snapshot(output) if output else None
-        self._grid_telemetry.replace_meter(meter, fields, generation)
+            fields = (
+                (parse_grid_meter_snapshot(output) | parse_energy_snapshot(output))
+                if output
+                else None
+            )
+        # Timestamp the full reply, never individual change signals: unchanged
+        # counters are fresh when read again. The existing generation guard
+        # rejects replies acquired across owner or source changes.
+        observed_at, observed_mono = time.time(), time.monotonic()
+        with self._grid_energy_timezone_lock:
+            current = generation == self._grid_telemetry.generation
+            accepted = self._grid_telemetry.replace_meter(meter, fields, generation)
+            source = parse_meter_source(meter, fields) if isinstance(fields, dict) else None
+            identity_matches = (
+                source is not None
+                and self._grid_telemetry.selected_meter_identity()
+                == (source["service"], source["device_instance"])
+            )
+            if accepted and identity_matches:
+                self._grid_energy.observe(
+                    meter,
+                    fields,
+                    self._grid_energy_timezone,
+                    observed_at=observed_at,
+                    observed_mono=observed_mono,
+                )
+                self._grid_energy_generation = generation + 1
+            elif current:
+                # Record the gap at acquisition time; waiting for a display getter
+                # would allow an unchanged midnight bracket to span a failed read.
+                self._grid_energy.invalidate()
 
     def _poll_shunt_data(self):
         """Poll bank V/I/P from the SmartShunt service (tree query)."""
-        if not self._shunt_service:
+        token = self._shunt_token()
+        service, _generation = token
+        if not service:
+            self._commit_shunt_snapshot(token, None, {})
             return
-        output = self._safe_subprocess_tracked(
+        fields, deadline = self._native_reconciliation_read(service)
+        if fields is not None:
+            parsed = self._snapshot_numbers(fields, SHUNT_SIGNAL_PATHS)
+            if "bp" in parsed:
+                parsed["bp"] = int(parsed["bp"])
+            connected = fields.get(CONNECTED_PATH)
+            self._commit_shunt_snapshot(
+                token, None if connected is None else self._optional_float(connected) == 1, parsed
+            )
+            return
+        output = self._reconciliation_fallback(
             [
                 "dbus-send",
                 "--system",
                 "--print-reply",
-                f"--dest={self._shunt_service}",
+                f"--dest={service}",
                 "/",
                 GET_VALUE_METHOD,
             ],
-            service=self._shunt_service,
-            timeout=0.5,
+            service=service,
+            deadline=deadline,
         )
         if output:
-            self._system_data.update(parse_shunt_data_output(output))
-            self._system_data["_last_update"] = time.time()
+            self._commit_shunt_snapshot(
+                token, self._tree_bool(output, "Connected"), parse_shunt_data_output(output)
+            )
+        else:
+            self._commit_shunt_snapshot(token, None, {})
+
+    def _shunt_token(self) -> tuple[str | None, int]:
+        """Identify the source and latest observation before starting a read."""
+        with self._shunt_lock:
+            return self._shunt_service, self._shunt_generation
+
+    def _commit_shunt_snapshot(self, token, connected, values) -> bool:
+        """Reject a reply superseded by a signal, disconnect, or source change."""
+        with self._shunt_lock:
+            if token != self._shunt_token():
+                return False
+            self._shunt_connected = connected
+            if values:
+                self._accept_shunt_data(values)
+                self._system_data["_last_update"] = time.time()
+            else:
+                self._clear_shunt_data()
+            return True
+
+    def _clear_shunt_data(self) -> None:
+        """Invalidate cached measurements and any in-flight older read."""
+        with self._shunt_lock:
+            self._shunt_generation += 1
+            for key in SHUNT_SIGNAL_PATHS.values():
+                self._system_data[key] = None
+            self._shunt_read_times.clear()
+
+    def _accept_shunt_data(self, values: dict) -> None:
+        """Atomically replace one accepted snapshot and its local read ages."""
+        with self._shunt_lock:
+            if self._shunt_connected is False:
+                self._clear_shunt_data()
+                return
+            self._shunt_generation += 1
+            for key in SHUNT_SIGNAL_PATHS.values():
+                self._system_data[key] = values.get(key)
+                self._shunt_read_times[key] = time.monotonic()
+
+    def _merge_battery_status(self, data: dict) -> None:
+        """Expose local read quality without claiming a physical sample timestamp."""
+        with self._shunt_lock:
+            # A caller's copy may precede a signal. Pair current measurements
+            # with their own connection state and timestamps, under one lock.
+            data.update({key: self._system_data.get(key) for key in SHUNT_SIGNAL_PATHS.values()})
+            self._merge_battery_status_locked(data)
+
+    def _merge_battery_status_locked(self, data: dict) -> None:
+        """Compose availability while the battery observation lock is held."""
+        now = time.monotonic()
+        reason = None
+        if not self._shunt_service:
+            reason = "missing_source"
+        elif self._shunt_connected is False:
+            reason = "disconnected"
+        ages = []
+        for key in SHUNT_SIGNAL_PATHS.values():
+            value, age, stale = self._battery_observation(data, key, now)
+            if age is not None:
+                ages.append(age)
+            if stale:
+                reason = reason or "stale_read"
+            data[key] = None if reason in ("missing_source", "disconnected") else value
+        available = all(data.get(key) is not None for key in ("bv", "bc", "bp"))
+        data["battery_data"] = {
+            "available": available,
+            "reason": reason or (None if available else "incomplete"),
+            "source": self._shunt_service,
+            "read_age_seconds": max(ages) if ages else None,
+            "sample_age_seconds": None,
+        }
+
+    def _native_reconciliation_read(
+        self, service: str, path: str | None = None
+    ) -> tuple[dict | str | None, float | None]:
+        """Reserve half of one 0.5s read budget for CLI; never reconnect here."""
+        if self._native is None or not self._service_healthy(service):
+            return None, None
+        deadline = time.monotonic() + 0.5
+        value = (
+            self._native.get_values_connected(service, timeout=0.25)
+            if path is None
+            else self._native.get_value_connected(service, path, timeout=0.25)
+        )
+        valid = isinstance(value, dict) if path is None else value is not None
+        if valid:
+            self._record_service_success(service)
+            return value, deadline
+        return None, deadline
+
+    def _reconciliation_fallback(
+        self, cmd: list, service: str, deadline: float | None
+    ) -> str | None:
+        """Do not spend another deadline after a native timeout exhausted this read."""
+        timeout = 0.5 if deadline is None else deadline - time.monotonic()
+        if timeout <= 0:
+            if self._service_healthy(service):
+                self._record_service_failure(service)
+            return None
+        return self._safe_subprocess_tracked(cmd, service, timeout)
+
+    @staticmethod
+    def _snapshot_numbers(fields: dict, paths: dict[str, str]) -> dict[str, float]:
+        """Extract finite readings; absent/invalid values are not measured zeroes."""
+        result = {}
+        for path, key in paths.items():
+            try:
+                value = float(fields[path])
+            except (KeyError, TypeError, ValueError):
+                continue
+            if math.isfinite(value):
+                result[key] = value
+        return result
 
     def _read_product_name(self, service: str) -> str:
         """Product name of a battery service ('' when unreadable)."""
@@ -926,18 +1546,61 @@ class VictronDBus:
         self._last_pv_time = time.time()
 
     def _reconcile_acload_power(self):
-        """Refresh Emporia Vue channels (native-first; see _reconcile_mppt_data)."""
-        for service in self._acload_services:
-            name = self._dbus_get(service, ACLOAD_NAME_PATH)
-            if name:
-                self._acload_names[service] = name.strip()
-        self._acload_powers_by_service = {
-            service: self._get_float_nolock(service, AC_POWER_PATH)
-            for service in self._acload_services
-        }
+        """Refresh available Vue channels and probe failed channels less frequently.
+
+        This auxiliary display cache keeps its existing zero-on-failure behavior.
+        The independently timestamped grid-backup reader is not throttled here.
+        """
+        services = tuple(self._acload_services)
+        self._prune_acload_caches(set(services))
+        for service in services:
+            self._poll_acload_service(service)
         self._last_acload_time = time.time()
 
-    def _query_battery_chain_socs(self) -> list[float]:
+    def _prune_acload_caches(self, active_services: set[str]) -> None:
+        """Drop cache entries for services that are no longer subscribed."""
+        with self._acload_lock:
+            for cache in (
+                self._acload_retry_state,
+                self._acload_signal_generation,
+                self._acload_powers_by_service,
+            ):
+                for service in tuple(cache):
+                    if service not in active_services:
+                        cache.pop(service, None)
+
+    def _poll_acload_service(self, service: str) -> None:
+        """Probe one Vue channel unless its failed-poll backoff is active."""
+        with self._acload_lock:
+            previous = self._acload_retry_state.get(service)
+            if previous is not None and time.monotonic() < previous[0]:
+                return
+            generation = self._acload_signal_generation.get(service, 0)
+        name = self._dbus_get(service, ACLOAD_NAME_PATH)
+        if name:
+            self._acload_names[service] = name.strip()
+        raw = self._dbus_get(service, AC_POWER_PATH)
+        try:
+            value = float(raw) if not isinstance(raw, bool) else math.nan
+        except (TypeError, ValueError, OverflowError):
+            value = math.nan
+        with self._acload_lock:
+            # A newer valid signal wins over an in-flight poll's late reply.
+            if generation != self._acload_signal_generation.get(service, 0):
+                return
+            if math.isfinite(value):
+                self._acload_powers_by_service[service] = value
+                self._acload_retry_state.pop(service, None)
+                return
+            self._acload_powers_by_service[service] = 0.0
+            delay = (
+                VUE_RETRY_INITIAL_SECONDS
+                if previous is None
+                else min(previous[1] * 2, VUE_RETRY_MAX_SECONDS)
+            )
+            self._acload_retry_state[service] = (time.monotonic() + delay, delay)
+
+    def _query_battery_chain_socs(self) -> list[float | None]:
         """Query all battery chain services for SoC (shared by poll and fallback).
 
         Goes through the native-first _dbus_get helper on purpose: the
@@ -948,19 +1611,16 @@ class VictronDBus:
         """
         socs = []
         for service in (BATTERY_CHAIN_1, BATTERY_CHAIN_2):
+            if not self._battery_source_status(service)["available"]:
+                socs.append(None)
+                continue
             val = self._dbus_get(service, "/Soc")
             try:
                 soc = float(val) if val is not None else None
             except (TypeError, ValueError):
                 logger.debug("Battery chain SoC parse failed: %s", val)
                 soc = None
-            if soc is not None:
-                self._last_known_chain_soc[service] = soc
-                socs.append(soc)
-            else:
-                # Fall back to the last known-good value for this chain instead
-                # of a fabricated 0.0 (a 0% SoC would wrongly throttle DVCC).
-                socs.append(self._last_known_chain_soc.get(service, 0.0))
+            socs.append(soc if soc is not None and math.isfinite(soc) and 0 <= soc <= 100 else None)
         return socs
 
     def _poll_battery_chain_socs(self):
@@ -974,7 +1634,11 @@ class VictronDBus:
             return
 
         for service in BATTERY_CELL_SERVICES:
-            output = self._safe_subprocess_tracked(
+            fields, deadline = self._native_reconciliation_read(service)
+            if fields is not None:
+                self._cache_chain_snapshot(service, fields)
+                continue
+            output = self._reconciliation_fallback(
                 [
                     "dbus-send",
                     "--system",
@@ -984,7 +1648,7 @@ class VictronDBus:
                     GET_VALUE_METHOD,
                 ],
                 service=service,
-                timeout=0.5,
+                deadline=deadline,
             )
             if not output:
                 continue
@@ -992,6 +1656,35 @@ class VictronDBus:
             self._parse_and_cache_chain_data(service, output)
 
         self._last_battery_cell_data_time = time.time()
+
+    def _cache_chain_snapshot(self, service: str, fields: dict) -> None:
+        """Cache the same contiguous voltages/sparse temperatures as the CLI tree."""
+        paths = {
+            **{f"/Cell/{i}/Voltage": f"v{i}" for i in range(1, 17)},
+            **{f"/Cell/{i}/Temperature": f"t{i}" for i in range(1, 17)},
+            "/Soc": "soc",
+            "/Info/AllowCharge": "allow_charge",
+            "/Info/AllowDischarge": "allow_discharge",
+        }
+        values = self._snapshot_numbers(fields, paths)
+        voltages = []
+        max_cell = min(self._chain_cell_counts.get(service, 16) + 1, 16)
+        for i in range(1, max_cell + 1):
+            if f"v{i}" not in values:
+                break
+            voltages.append(values[f"v{i}"])
+        if voltages:
+            self._chain_cell_counts[service] = len(voltages)
+        result = self._cached_battery_cell_data.setdefault(service, {})
+        result.update(
+            voltages=voltages,
+            temps=[values[f"t{i}"] for i in range(1, 17) if f"t{i}" in values],
+            soc=values.get("soc"),
+            allow_charge=int(values["allow_charge"]) == 1 if "allow_charge" in values else None,
+            allow_discharge=int(values["allow_discharge"]) == 1
+            if "allow_discharge" in values
+            else None,
+        )
 
     def _parse_and_cache_chain_data(self, service: str, output: str) -> None:
         """Parse tree query output and cache chain data."""
@@ -1093,29 +1786,32 @@ class VictronDBus:
         self._last_inverter_state_time = time.time()
 
     def _poll_inverter_power(self):
-        """Poll inverter power (uses _safe_subprocess directly to avoid lock contention)"""
+        """Reconcile inverter power on the persistent reader, with bounded CLI fallback."""
         if not self._vebus_service:
             return
-
-        output = self._safe_subprocess_tracked(
-            [
-                "dbus-send",
-                "--system",
-                PRINT_REPLY_LITERAL,
-                f"--dest={self._vebus_service}",
-                "/Devices/0/Ac/Inverter/P",
-                GET_VALUE_METHOD,
-            ],
-            service=self._vebus_service,
-            timeout=0.5,
+        output, deadline = self._native_reconciliation_read(
+            self._vebus_service, VEBUS_INV_POWER_PATH
         )
+        if output is None:
+            output = self._reconciliation_fallback(
+                [
+                    "dbus-send",
+                    "--system",
+                    PRINT_REPLY_LITERAL,
+                    f"--dest={self._vebus_service}",
+                    VEBUS_INV_POWER_PATH,
+                    GET_VALUE_METHOD,
+                ],
+                service=self._vebus_service,
+                deadline=deadline,
+            )
         if output:
             try:
                 parts = output.strip().split()
                 if parts:
                     self._system_data["inv_power"] = int(float(parts[-1]))
                     self._consecutive_errors = 0
-            except (ValueError, TypeError) as e:
+            except (ValueError, TypeError, OverflowError) as e:
                 logger.debug("Inverter power parse failed: %s", e)
                 self._consecutive_errors += 1
         else:
@@ -1137,8 +1833,8 @@ class VictronDBus:
             for service in self._mppt_services
         ]
 
-        # Tasmota: dbus-tasmota-pv publishes both counters directly from the
-        # plug telemetry (ENERGY.Today / ENERGY.Yesterday) - no arithmetic here.
+        # PV publishers expose both counters directly on D-Bus. For example,
+        # dbus-tasmota-pv maps ENERGY.Today / ENERGY.Yesterday; no arithmetic here.
         self._cached_pv_inverter_daily_yields = [
             self._get_float_nolock(s, PV_INVERTER_ENERGY_DAILY_PATH)
             for s in self._pv_inverter_services
@@ -1153,7 +1849,7 @@ class VictronDBus:
         """Now in the user's timezone (/Settings/System/TimeZone).
         Falls back to system localtime (UTC on Venus) if setting is missing."""
         if not self._tz_name:
-            self._tz_name = self._dbus_get(SETTINGS_SERVICE, "/Settings/System/TimeZone") or ""
+            self._tz_name = self._dbus_get(SETTINGS_SERVICE, TIME_ZONE_PATH) or ""
         if self._tz_name:
             try:
                 return datetime.now(ZoneInfo(self._tz_name))
@@ -1162,9 +1858,15 @@ class VictronDBus:
                 self._tz_name = ""
         return datetime.fromtimestamp(time.time()).astimezone()
 
-    def get_local_hour(self) -> int:
-        """Hour-of-day in the user's timezone (/Settings/System/TimeZone)."""
-        return self._local_now().hour
+    def get_configured_timezone(self) -> ZoneInfo | None:
+        """Refresh the GX timezone on a background caller; unknown blocks TOU charge."""
+        name = self._dbus_get(SETTINGS_SERVICE, TIME_ZONE_PATH)
+        if not name:
+            return None
+        try:
+            return ZoneInfo(name)
+        except (ValueError, KeyError):
+            return None
 
     @staticmethod
     def _tou_setting_int(raw: str | None) -> int | None:
@@ -1320,6 +2022,7 @@ class VictronDBus:
                 json.dump(
                     {
                         "date": self._battery_energy_date,
+                        "date_iso": self._local_now().date().isoformat(),
                         "charge": self._cached_battery_daily_energy[0],
                         "discharge": self._cached_battery_daily_energy[1],
                         "y_charge": self._battery_energy_yesterday[0],
@@ -1339,8 +2042,26 @@ class VictronDBus:
                 data = json.load(f)
             charge = float(data.get("charge", 0.0))
             discharge = float(data.get("discharge", 0.0))
-            date = int(data.get("date", 0))
             today = self._local_today()
+            today_date = self._local_now().date()
+            date_iso = data.get("date_iso")
+            if isinstance(date_iso, str):
+                # Calendar dates from this version; a day-of-year alone cannot
+                # distinguish 1 January from the same date in a prior year.
+                if date_iso == today_date.isoformat():
+                    self._cached_battery_daily_energy = (charge, discharge)
+                    self._battery_energy_date = today
+                    self._battery_energy_yesterday = (
+                        float(data.get("y_charge", 0.0)),
+                        float(data.get("y_discharge", 0.0)),
+                    )
+                elif date_iso == (today_date - timedelta(days=1)).isoformat():
+                    self._battery_energy_yesterday = (charge, discharge)
+                    self._battery_energy_date = today  # skip rollover (would zero yesterday)
+                # Older files are ignored rather than misread as yesterday.
+                return
+            # Legacy files store only the day-of-year; keep reading them.
+            date = int(data.get("date", 0))
             if date == today:
                 self._cached_battery_daily_energy = (charge, discharge)
                 self._battery_energy_date = date
@@ -1348,7 +2069,7 @@ class VictronDBus:
                     float(data.get("y_charge", 0.0)),
                     float(data.get("y_discharge", 0.0)),
                 )
-            elif date == (self._local_now() - timedelta(days=1)).timetuple().tm_yday:
+            elif date == (today_date - timedelta(days=1)).timetuple().tm_yday:
                 self._battery_energy_yesterday = (charge, discharge)
                 self._battery_energy_date = today  # skip rollover (would zero yesterday)
         except (OSError, ValueError, TypeError):
@@ -1362,12 +2083,20 @@ class VictronDBus:
     def mppt_services(self) -> list:
         return self._mppt_services
 
-    def _safe_subprocess(self, cmd: list, timeout: float = 0.5) -> str | None:
+    def _safe_subprocess(
+        self, cmd: list, timeout: float = 0.5, *, write_diagnostic: bool = False
+    ) -> str | None:
         """Run subprocess with strict timeout and error handling"""
         self.subprocess_calls += 1
         try:
-            # Use start_new_session to be able to kill the whole process group
-            result = subprocess.run(
+            # Only the system D-Bus clients are allowed in the privileged daemon.
+            # Never resolve them through an inherited or operator-modified PATH.
+            executables = {"dbus": "/usr/bin/dbus", "dbus-send": "/usr/bin/dbus-send"}
+            cmd = [executables[cmd[0]], *cmd[1:]]
+            # Isolate the client from daemon signals. subprocess.run kills and
+            # reaps the D-Bus client itself before raising TimeoutExpired.
+            # Repository-controlled argv; no shell interpolation or external command text.
+            result = subprocess.run(  # nosec B603
                 cmd,
                 capture_output=True,
                 text=True,
@@ -1380,7 +2109,10 @@ class VictronDBus:
         except subprocess.TimeoutExpired:
             pass  # Timeout is expected sometimes
         except Exception as e:
-            logger.debug("D-Bus subprocess failed: %s", e)
+            if write_diagnostic:
+                self._record_write_diagnostic("cli_exception", error_type=type(e).__name__)
+            else:
+                logger.debug("D-Bus subprocess failed: %s", e)
         return None
 
     def _service_healthy(self, service: str) -> bool:
@@ -1402,13 +2134,25 @@ class VictronDBus:
                 self.SERVICE_BACKOFF_BASE * (2 ** (fails - self.SERVICE_FAIL_THRESHOLD)),
                 self.SERVICE_BACKOFF_MAX,
             )
-            self._service_backoff_until[service] = time.time() + backoff
-            logger.warning(
-                "D-Bus service %s unresponsive (%d failures), backing off %.0fs",
-                service,
-                fails,
-                backoff,
+            control_critical = service == SYSTEM_SERVICE or service.startswith(
+                "com.victronenergy.grid."
             )
+            if control_critical:
+                backoff = self.CONTROL_CRITICAL_BACKOFF_MAX
+                logger.debug(
+                    "D-Bus control service %s unresponsive (%d failures); retrying in %.0fs",
+                    service,
+                    fails,
+                    backoff,
+                )
+            else:
+                logger.warning(
+                    "D-Bus service %s unresponsive (%d failures), backing off %.0fs",
+                    service,
+                    fails,
+                    backoff,
+                )
+            self._service_backoff_until[service] = time.time() + backoff
 
     def _safe_subprocess_tracked(self, cmd: list, service: str, timeout: float = 0.5) -> str | None:
         """Run subprocess with service health tracking (for background poll).
@@ -1425,6 +2169,12 @@ class VictronDBus:
     def dbus_get(self, service: str, path: str) -> str | None:
         """Public single-value read (native connection, CLI fallback)."""
         return self._dbus_get(service, path)
+
+    def dbus_get_connected(self, service: str, path: str, timeout: float = 0.25) -> str | None:
+        """Read on the existing telemetry connection; never reconnect or fork CLI."""
+        if self._native is None:
+            return None
+        return self._native.get_value_connected(service, path, timeout=timeout)
 
     def _dbus_get(self, service: str, path: str) -> str | None:
         """Get a single value from D-Bus (native connection, CLI fallback).
@@ -1481,27 +2231,22 @@ class VictronDBus:
         return None
 
     def _dbus_set(self, service: str, path: str, value: int, value_type: str = "int16") -> bool:
-        """Set a value on D-Bus (native connection, CLI fallback).
-        Uses _set_lock so writes never wait behind telemetry reads."""
+        """Set a value on the write-only native connection, then CLI fallback.
+        Keep both attempts under one lock so a later write cannot be
+        overwritten by an older caller's delayed CLI fallback."""
 
-        if self._native is not None:
-            with self._set_lock:
-                ok = self._native.set_value(service, path, value, value_type)
-            if ok:
-                self._consecutive_errors = 0
-                self._last_success_time = time.time()
-                return True
-            else:
-                logger.warning(
-                    f"Native D-Bus set failed: service={service}, path={path}, value={value}, type={value_type}"
-                )
-                logger.debug(
-                    "Native D-Bus set failed, falling back to dbus-send: %s %s",
-                    service,
-                    path,
-                )
-
+        native_failed = False
+        lock_requested = time.monotonic()
         with self._set_lock:
+            self._record_write_lock_timing(lock_requested, time.monotonic())
+            if self._native_write is not None:
+                ok = self._native_write.set_value(service, path, value, value_type)
+                if ok:
+                    self._consecutive_errors = 0
+                    self._last_success_time = time.time()
+                    return True
+                native_failed = True
+
             result = self._safe_subprocess(
                 [
                     "dbus-send",
@@ -1514,21 +2259,34 @@ class VictronDBus:
                     f"variant:{value_type}:{value}",
                 ],
                 timeout=0.5,
+                write_diagnostic=True,
             )
             # BusItem.SetValue returns zero on acceptance, nonzero on rejection.
             # A successful dbus-send dispatch with no reply proves nothing.
-            if isinstance(result, str) and re.search(
-                r"^\s*(?:u?int32)\s+0\s*$", result, re.MULTILINE
-            ):
+            accepted = isinstance(result, str) and bool(
+                re.search(r"^\s*u?int32\s+0\s*$", result, re.MULTILINE)
+            )
+            if accepted:
                 self._consecutive_errors = 0
                 self._last_success_time = time.time()
-                return True
+            else:
+                self._consecutive_errors += 1
 
-            logger.warning(
-                f"D-Bus set failed (fallback): service={service}, path={path}, value={value}, type={value_type}"
+        # Callers can still hold a hardware/watchdog lock after _set_lock exits.
+        # Never execute synchronous logging handlers anywhere on this write path.
+        if native_failed:
+            self._record_write_diagnostic(
+                "native_fallback",
+                service=service,
+                path=path,
+                value_type=value_type,
+                accepted=accepted,
             )
-            self._consecutive_errors += 1
-            return False
+        if not accepted:
+            self._record_write_diagnostic(
+                "fallback_rejected", service=service, path=path, value_type=value_type
+            )
+        return accepted
 
     def get_system_data(self) -> dict[str, Any]:
         """
@@ -1541,15 +2299,7 @@ class VictronDBus:
             or (self._signals_healthy() and self._system_data.get("_last_update", 0) > 0)
         )
         if cache_fresh:
-            # The signal path can update _system_data one key at a time, so on
-            # the very first cycle the cached dict may hold only a subset of
-            # keys. Merge over full defaults so hot-path consumers (which index
-            # g1/g2/t1/t2/gt/tt/bv/bc/bp directly) never KeyError on startup.
-            data = dict(self._system_data)
-            for k in _SYSTEM_DATA_KEYS:
-                data.setdefault(k, 0)
-            self._merge_grid_status(data)
-            return data
+            return self._cached_system_snapshot()
 
         # Fallback: synchronous call if cache stale (should rarely happen)
         data = {
@@ -1559,9 +2309,9 @@ class VictronDBus:
             "t1": 0,
             "t2": 0,
             "tt": 0,
-            "bv": 0.0,
-            "bc": 0.0,
-            "bp": 0,
+            "bv": None,
+            "bc": None,
+            "bp": None,
             "pv_total": 0,
         }
 
@@ -1580,36 +2330,48 @@ class VictronDBus:
 
         if not output:
             if generation == self._grid_telemetry.generation:
-                self._grid_telemetry.unavailable("System grid read unavailable")
+                self._invalidate_grid_snapshot(generation, "System grid read unavailable")
+            self._schedule_grid_retry()
             self._merge_grid_status(data)
+            self._merge_battery_status(data)
             return data
 
         parsed = parse_system_data_output(output)
-        applied_generation = self._grid_telemetry.replace(parse_grid_snapshot(output), generation)
+        applied_generation = self._replace_grid_snapshot(parse_grid_snapshot(output), generation)
         if applied_generation is not None:
             self._refresh_grid_meter(applied_generation)
+        self._schedule_grid_retry()
         data.update(parsed)
 
         # Bank V/I/P from the SmartShunt only (see SHUNT_SIGNAL_PATHS note).
-        if self._shunt_service:
+        token = self._shunt_token()
+        service, _generation = token
+        if service:
             shunt_output = self._safe_subprocess(
                 [
                     "dbus-send",
                     "--system",
                     "--print-reply",
-                    f"--dest={self._shunt_service}",
+                    f"--dest={service}",
                     "/",
                     GET_VALUE_METHOD,
                 ],
                 timeout=0.5,
             )
             if shunt_output:
-                data.update(parse_shunt_data_output(shunt_output))
+                self._commit_shunt_snapshot(
+                    token,
+                    self._tree_bool(shunt_output, "Connected"),
+                    parse_shunt_data_output(shunt_output),
+                )
+            else:
+                self._commit_shunt_snapshot(token, None, {})
+        self._merge_battery_status(data)
         self._merge_grid_status(data)
         return data
 
     def _merge_grid_status(self, data: dict[str, Any]) -> None:
-        status = self._grid_telemetry.snapshot()
+        status = self.get_grid_status()
         # Keep display data on an outage, but never label it valid for control.
         data.update(
             {
@@ -1621,7 +2383,8 @@ class VictronDBus:
 
     def get_grid_status(self) -> dict[str, Any]:
         """Read control validity without triggering synchronous device I/O."""
-        return self._grid_telemetry.snapshot()
+        primary = self._grid_telemetry.snapshot()
+        return self._grid_backup.select(primary) if self._grid_backup else primary
 
     def get_inverter_state(self) -> tuple[int, str]:
         """Get inverter state code and description - pure background-cache read.
@@ -1644,11 +2407,12 @@ class VictronDBus:
             try:
                 self._cached_inverter_state = self._parse_inverter_state_code(val)
             except (ValueError, TypeError):
+                # Keep the last known state when a transient sample is malformed.
                 pass
         self._last_inverter_state_time = time.time()
         return self._cached_inverter_state
 
-    def get_battery_soc_local(self, sys_data: dict[str, Any] | None = None) -> float:
+    def get_battery_soc_local(self, sys_data: dict[str, Any] | None = None) -> float | None:
         """
         Calculate battery SOC locally from D-Bus voltage (HA "Battery %" paradigm).
         Replaces the shunt's own SoC, which reads bogus 100% while charging.
@@ -1656,7 +2420,7 @@ class VictronDBus:
         """
         if sys_data is None:
             sys_data = self.get_system_data()
-        voltage = sys_data.get("bv", 0.0)
+        voltage = sys_data.get("bv")
 
         return calculate_battery_soc_from_voltage(voltage)
 
@@ -1666,7 +2430,7 @@ class VictronDBus:
 
     def get_ac_in_power(self) -> int | None:
         """Get valid grid power for the filter; unavailable input is not zero."""
-        data = self._grid_telemetry.snapshot()
+        data = self.get_grid_status()
         return data["gt"] if data["_grid_valid"] else None
 
     def set_grid_setpoint(self, watts: int) -> bool:
@@ -1749,17 +2513,27 @@ class VictronDBus:
         main-thread native read here contended with the poll on the same bus,
         contributing to the update_state tail spikes. The only synchronous
         read is a one-shot on startup."""
+        # Keep the normal 5Hz control-loop read independent of slow settings
+        # reconciliation. Only an empty cache (startup or explicit write) waits.
         with self._dbus_lock:
             if self._ess_mode_cache is not None and self._ess_mode_cache_time > 0:
                 return dict(self._ess_mode_cache)
-        self._reconcile_ess_mode()
-        with self._dbus_lock:
-            return dict(self._ess_mode_cache)
+        with self._ess_selection_lock:
+            with self._dbus_lock:
+                if self._ess_mode_cache is not None and self._ess_mode_cache_time > 0:
+                    return dict(self._ess_mode_cache)
+            self._reconcile_ess_mode()
+            with self._dbus_lock:
+                return dict(self._ess_mode_cache)
 
     def _reconcile_ess_mode(self) -> None:
         """Refresh the ESS mode cache from settings (poll thread only)."""
-        hub4_mode = 0
-        bl_state = 0
+        with self._ess_selection_lock:
+            self._read_ess_mode()
+
+    def _read_ess_mode(self) -> None:
+        hub4_mode = None
+        bl_state = None
 
         val = self._dbus_get(SETTINGS_SERVICE, HUB4_MODE_PATH)
         if val:
@@ -1775,22 +2549,20 @@ class VictronDBus:
             except (ValueError, TypeError) as e:
                 logger.debug("BatteryLife state parse failed: %s", e)
 
-        if hub4_mode == 3:
-            mode_name = "External control"
-            is_external = True
-        elif hub4_mode == 1:
-            is_external = False
-            if bl_state in (0, 10):
-                mode_name = "Optimized without BatteryLife"
-            elif bl_state == 9:
-                mode_name = "Keep batteries charged"
-            else:
-                mode_name = "Optimized (BatteryLife)"
-        else:
-            mode_name = f"Unknown ({hub4_mode})"
-            is_external = False
+        mode_name, is_external = self._ess_mode_description(hub4_mode, bl_state)
 
+        from .ess_modes import selected_mode
+
+        vebus_mode = None
+        if self._vebus_service:
+            raw = self._dbus_get_native_only(self._vebus_service, "/Mode")
+            try:
+                vebus_mode = int(raw) if raw is not None else None
+            except (ValueError, TypeError):
+                vebus_mode = None
         result = {
+            "selected": selected_mode(hub4_mode, bl_state, vebus_mode),
+            "vebus_mode": vebus_mode,
             "hub4_mode": hub4_mode,
             "battery_life_state": bl_state,
             "mode_name": mode_name,
@@ -1801,7 +2573,11 @@ class VictronDBus:
             self._ess_mode_cache_time = time.time()
 
     def set_ess_mode(self, external: bool) -> bool:
-        """Set ESS mode"""
+        """Legacy toggle setter, serialized with explicit selections and observations."""
+        with self._ess_selection_lock:
+            return self._set_legacy_ess_mode(external)
+
+    def _set_legacy_ess_mode(self, external: bool) -> bool:
         if external:
             result = self._dbus_set(SETTINGS_SERVICE, HUB4_MODE_PATH, 3, "int32")
         else:
@@ -1817,6 +2593,83 @@ class VictronDBus:
             self._ess_mode_cache = None
             self._ess_mode_cache_time = 0.0
         return result
+
+    def select_ess_mode(self, mode: str) -> None:
+        """Apply an absolute choice; never turn power on as a side effect of ESS selection."""
+        from .ess_modes import BATTERY_LIFE_PATH, MODES
+
+        if mode not in MODES:
+            raise ValueError("Unknown ESS mode")
+        with self._ess_selection_lock:
+            writes = self._ess_mode_writes(mode, BATTERY_LIFE_PATH)
+            try:
+                for service, path, value in writes:
+                    if not self._dbus_set(service, path, value, "int32"):
+                        raise RuntimeError(
+                            "ESS change unconfirmed; check the current mode before retrying"
+                        )
+            finally:
+                with self._dbus_lock:
+                    self._ess_mode_cache = None
+                    self._ess_mode_cache_time = 0.0
+
+    @staticmethod
+    def _optional_float(raw) -> float | None:
+        try:
+            value = float(raw)
+            return value if math.isfinite(value) else None
+        except (TypeError, ValueError, OverflowError):
+            return None
+
+    def _read_battery_status_fields(self, service: str) -> tuple[object, object, object]:
+        """Read completeness and sample-age metadata, preferring one Info tree."""
+        fields = ("/DataComplete", "/LastMeasurementMonotonic", "/DataTimeout")
+        metadata = (
+            self._native.get_values(service, path="/Info") if self._native is not None else None
+        )
+        if metadata is None:
+            # Older producers may expose individual items without an Info tree.
+            return tuple(self._dbus_get_native_only(service, "/Info" + field) for field in fields)
+        # A working tree reports absent optional items without repeated errors.
+        return tuple(metadata.get(field) for field in fields)
+
+    def _battery_source_status(self, service: str) -> dict:
+        """Check upstream readiness; only upstream timestamps describe sample age."""
+        status = {
+            "available": False,
+            "reason": "disconnected",
+            "source": service,
+            "sample_age_seconds": None,
+        }
+        if (
+            not self._service_healthy(service)
+            or self._optional_float(self._dbus_get(service, CONNECTED_PATH)) != 1
+        ):
+            return status
+        complete_raw, sampled_raw, timeout_raw = self._read_battery_status_fields(service)
+        if complete_raw is not None:
+            self._complete_battery_sources.add(service)
+        if sampled_raw is not None or timeout_raw is not None:
+            self._timestamped_battery_sources.add(service)
+        complete = self._optional_float(complete_raw)
+        sampled = self._optional_float(sampled_raw)
+        timeout = self._optional_float(timeout_raw)
+        # A failed native metadata read must not downgrade an observed contract
+        # to a legacy source merely because CLI Connected/Soc reads still work.
+        if service in self._complete_battery_sources and complete != 1:
+            status["reason"] = "incomplete"
+            return status
+        if service in self._timestamped_battery_sources:
+            status["reason"] = "incomplete"
+            if sampled is None or timeout is None or timeout <= 0:
+                return status
+            age = time.monotonic() - sampled
+            status["sample_age_seconds"] = age
+            if not 0 <= age < timeout:
+                status["reason"] = "stale_sample"
+                return status
+        status.update(available=True, reason=None)
+        return status
 
     @staticmethod
     def _parse_float_or_zero(raw: str) -> float:
@@ -1872,7 +2725,9 @@ class VictronDBus:
         return self._parse_float_or_zero(parts[-1]) if parts else 0.0
 
     @staticmethod
-    def _battery_state(current: float) -> str:
+    def _battery_state(current: float | None) -> str:
+        if current is None:
+            return "Unknown"
         if current > 0.5:
             return "Charging"
         if current < -0.5:
@@ -1884,9 +2739,9 @@ class VictronDBus:
         max_reasonable = 86400 * 14
         if state not in ("Charging", "Discharging") or not 0 < ttg_sec < max_reasonable:
             return ""
-        h, m = divmod(ttg_sec, 3600)
-        m = m // 60
-        return f"{h}h {m:02d}m" if h > 0 else f"{m}m"
+        hours, remaining_seconds = divmod(ttg_sec, 3600)
+        minutes = remaining_seconds // 60
+        return f"{hours}h {minutes:02d}m" if hours > 0 else f"{minutes}m"
 
     def get_all_batteries(self) -> list:
         """Get detailed data for all battery chains - pure background-cache read.
@@ -1908,43 +2763,10 @@ class VictronDBus:
             ("com.victronenergy.battery.virtual_chain", "Virtual Battery"),
         ]
 
-        def _query_battery(service: str, name: str) -> dict[str, Any]:
-            if not self._service_healthy(service):
-                return {
-                    "name": name,
-                    "voltage": 0.0,
-                    "current": 0.0,
-                    "power": 0,
-                    "soc": 0.0,
-                    "state": "Unknown",
-                    "time_to_go": "",
-                    "time_to_go_sec": None,
-                }
-            current = self._get_float(service, DC_CURRENT_PATH)
-            state = self._battery_state(current)
-            ttg_sec = None
-            # Native-only: these chain/virtual battery services do not export
-            # /TimeToGo, so a dbus-send fallback would fail too — but at 0.5s x
-            # chain under _dbus_lock, causing the update_state tail spikes.
-            ttg_raw = self._dbus_get_native_only(service, "/TimeToGo")
-            if ttg_raw is not None:
-                try:
-                    ttg_sec = max(0, int(float(ttg_raw)))
-                except (TypeError, ValueError):
-                    pass
-            return {
-                "name": name,
-                "voltage": self._get_float(service, "/Dc/0/Voltage"),
-                "current": current,
-                "power": self._get_float(service, "/Dc/0/Power"),
-                "soc": self._get_float(service, "/Soc"),
-                "state": state,
-                "time_to_go": self._format_time_to_go(ttg_sec or 0, state),
-                "time_to_go_sec": ttg_sec,
-            }
-
         with ThreadPoolExecutor(max_workers=len(battery_services)) as pool:
-            futures = [pool.submit(_query_battery, svc, name) for svc, name in battery_services]
+            futures = [
+                pool.submit(self._query_battery, svc, name) for svc, name in battery_services
+            ]
             batteries = [f.result() for f in futures]
 
         self._cached_all_batteries = batteries
@@ -1967,7 +2789,8 @@ class VictronDBus:
                 if v > 0:
                     voltages.append((v, offset + len(voltages)))
             except (ValueError, TypeError):
-                pass
+                # Ignore nonnumeric cells while retaining valid cells in this chain.
+                continue
 
         if discovered_count > 0:
             self._chain_cell_counts[service] = discovered_count
@@ -1986,7 +2809,8 @@ class VictronDBus:
                 if -50 <= t <= 100:
                     temps.append(t)
             except (ValueError, TypeError):
-                pass
+                # Ignore unavailable sensors while retaining valid temperatures.
+                continue
         return temps
 
     def _read_chain_soc(self, service: str) -> float | None:
@@ -2214,7 +3038,7 @@ class VictronDBus:
         return list(self._cached_mppt_daily_yields)
 
     def get_pv_inverter_daily_yields(self) -> list[float]:
-        """Get daily yield (kWh) for each Tasmota PV inverter - instant from background cache"""
+        """Get daily yield (kWh) for each PV inverter - instant from background cache"""
         return list(self._cached_pv_inverter_daily_yields)
 
     def get_mppt_yesterday_yields(self) -> list[float]:
@@ -2222,8 +3046,28 @@ class VictronDBus:
         return list(self._cached_mppt_yesterday_yields)
 
     def get_pv_inverter_yesterday_yields(self) -> list[float]:
-        """Get yesterday's yield (kWh) for each Tasmota PV inverter - instant from cache"""
+        """Get yesterday's yield (kWh) for each PV inverter - instant from cache"""
         return list(self._cached_pv_inverter_yesterday_yields)
+
+    def get_grid_daily_energy(self) -> dict:
+        """Daily physical-meter kWh from memory only; no D-Bus or filesystem I/O."""
+        if self._native is not None and not self._native.optional_subscriptions_healthy():
+            self._grid_energy.invalidate("timezone_unavailable")
+        result = self._grid_energy.snapshot()
+        source = result["source"]
+        identity = self._grid_telemetry.selected_meter_identity()
+        if source and (
+            self._grid_energy_generation != self._grid_telemetry.generation
+            or identity != (source["service"], source["device_instance"])
+        ):
+            self._grid_energy.invalidate("meter_unavailable")
+            result = self._grid_energy.snapshot()
+        return result
+
+    def persist_grid_energy(self) -> None:
+        """Called only by the display snapshot worker, separate from grid control."""
+        self._maintain_timezone_subscriptions()
+        self._grid_energy.persist()
 
     def get_battery_daily_energy(self) -> tuple[float, float]:
         """Get battery daily charge/discharge energy (kWh) - instant from background cache"""
@@ -2243,21 +3087,24 @@ class VictronDBus:
 
 # Singleton instance
 _victron: VictronDBus | None = None
+_victron_lock = threading.Lock()
 
 
 def get_victron(test_mode: bool = False) -> VictronDBus:
     """Get or create Victron D-Bus interface"""
     global _victron  # pylint: disable=global-statement
-    if _victron is None:
-        _victron = VictronDBus(test_mode=test_mode)
-    return _victron
+    with _victron_lock:
+        if _victron is None:
+            _victron = VictronDBus(test_mode=test_mode)
+        return _victron
 
 
 def reset_victron_for_testing() -> None:
     """Reset singleton for testing purposes"""
     global _victron  # pylint: disable=global-statement
-    if _victron is not None:
-        _victron._poll_stop_event.set()
-        if _victron._poll_thread:
-            _victron._poll_thread.join(timeout=1.0)
-    _victron = None
+    with _victron_lock:
+        if _victron is not None:
+            _victron._poll_stop_event.set()
+            if _victron._poll_thread:
+                _victron._poll_thread.join(timeout=1.0)
+        _victron = None

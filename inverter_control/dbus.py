@@ -1,24 +1,20 @@
 """D-Bus client for VUE sensors from dbus-emporia-vue service."""
 
-import importlib
 import logging
+import math
 import re
-import subprocess
+
+# Subprocess calls below use argument vectors with shell=False.
+import subprocess  # nosec B404
+import time
+from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from typing import Any
 
 logger = logging.getLogger("inverter-control")
-
-
-def _import_dbus() -> tuple[Any, Any] | tuple[None, None]:
-    """Return the BusType and MessageBus classes from the first available library."""
-    for library in ("dbus_fast", "dbus_next"):
-        try:
-            module = importlib.import_module(library)
-            return module.BusType, module.MessageBus
-        except (ImportError, AttributeError):
-            continue
-    return None, None
+DBUS_SEND = "/usr/bin/dbus-send"
+VUE_RETRY_INITIAL_SECONDS = 5.0
+VUE_RETRY_MAX_SECONDS = 60.0
 
 
 class VUESensorDBusClient:
@@ -30,11 +26,19 @@ class VUESensorDBusClient:
         expected custom_name string (e.g., "Garage") as defined in VUE_SENSORS.
     """
 
-    def __init__(self, vue_sensor_mapping: dict[str, str]):
+    def __init__(
+        self,
+        vue_sensor_mapping: dict[str, str],
+        *,
+        native_get: Callable[..., str | None] | None = None,
+    ):
         self._vue_sensor_mapping = vue_sensor_mapping
-        self._vue_proxies: dict[str, Any] = {}  # sensor key -> Properties interface
+        # Borrow an already-connected read client; do not own/close its transport.
+        self._native_get = native_get
         self._vue_services: dict[str, str] = {}  # sensor key -> dbus service name
-        self._bus = None
+        # Failed services only: (next retry on the monotonic clock, previous delay).
+        # Updated by the polling thread after its worker results are collected.
+        self._retry_state: dict[str, tuple[float, float]] = {}
         self._available = False
         self._setup_dbus()
 
@@ -48,55 +52,28 @@ class VUESensorDBusClient:
 
     def _setup_dbus(self) -> None:
         """Set up D-Bus connection or service mapping."""
-        bus_type, message_bus = _import_dbus()
-        if message_bus is not None:
-            self._connect_dbus(bus_type, message_bus)
-
-        # Fallback to dbus-send CLI tool (native on Victron Venus OS) if proxies empty
-        if not self._vue_proxies:
-            self._setup_dbus_send()
-
-        self._available = bool(self._vue_proxies or self._vue_services)
+        # Discovery stays on the existing CLI path. Polling can borrow a native
+        # read connection without creating another loop or reconnecting here.
+        self._setup_dbus_send()
+        self._available = bool(self._vue_services)
         if self._available:
-            count = len(self._vue_proxies) or len(self._vue_services)
-            logger.info(f"D-Bus VUE client initialized with {count} sensors")
+            logger.info("D-Bus VUE client initialized with %d sensors", len(self._vue_services))
         else:
-            logger.warning("No VUE sensor services or proxies could be created")
-
-    def _connect_dbus(self, bus_type: Any, message_bus: Any) -> None:
-        """Connect via dbus_fast/dbus_next and populate service proxies."""
-        try:
-            self._bus = message_bus(bus_type.SYSTEM).connect()
-            service_names = self._bus.list_names()
-            prefix = "com.victronenergy.acload."
-            acload_names = [name for name in service_names if name.startswith(prefix)]
-            for service_name in acload_names:
-                try:
-                    introspection = self._bus.introspect(service_name, "/")
-                    proxy = self._bus.get_proxy_object(service_name, "/", introspection)
-                    props = proxy.get_interface("org.freedesktop.DBus.Properties")
-                    custom_name = props.Get("com.victronenergy.BusItem", "/CustomName")
-                    custom_name_str = str(getattr(custom_name, "value", custom_name))
-                    key = self._key_for_custom_name(custom_name_str)
-                    self._vue_proxies[key] = props
-                except Exception as e:
-                    logger.warning(f"Failed to process service {service_name}: {e}")
-        except Exception as e:
-            logger.warning(f"Failed to connect via dbus_fast/next: {e}")
-            self._bus = None
+            logger.warning("No VUE sensor services could be discovered")
 
     def _setup_dbus_send(self) -> None:
         """Discover acload services using dbus-send CLI tool."""
         try:
             cmd = [
-                "dbus-send",
+                DBUS_SEND,
                 "--system",
                 "--print-reply",
                 "--dest=org.freedesktop.DBus",
                 "/org/freedesktop/DBus",
                 "org.freedesktop.DBus.ListNames",
             ]
-            result = subprocess.run(cmd, capture_output=True, text=True, timeout=3)
+            # Repository-controlled argv; no shell interpolation or external command text.
+            result = subprocess.run(cmd, capture_output=True, text=True, timeout=3)  # nosec B603
             if result.returncode != 0:
                 return
 
@@ -113,66 +90,141 @@ class VUESensorDBusClient:
         """Get CustomName via dbus-send."""
         try:
             cmd = [
-                "dbus-send",
+                DBUS_SEND,
                 "--system",
                 "--print-reply",
                 f"--dest={service}",
                 "/CustomName",
                 "com.victronenergy.BusItem.GetValue",
             ]
-            result = subprocess.run(cmd, capture_output=True, text=True, timeout=2)
+            # Repository-controlled argv; no shell interpolation or external command text.
+            result = subprocess.run(cmd, capture_output=True, text=True, timeout=2)  # nosec B603
             if result.returncode == 0:
                 m = re.search(r'string "([^"]+)"', result.stdout)
                 if m:
                     return m.group(1)
-        except Exception:
-            pass
+        except (OSError, subprocess.SubprocessError) as exc:
+            logger.debug("VUE name lookup failed: %s", type(exc).__name__)
         return None
 
+    @staticmethod
+    def _native_power(
+        native_get: Callable[..., str | None], service: str, remaining: float, deadline: float
+    ) -> float | None:
+        try:
+            raw = native_get(service, "/Ac/Power", timeout=min(0.25, remaining))
+            if isinstance(raw, (str, int, float)) and not isinstance(raw, bool):
+                value = float(raw)
+                if math.isfinite(value) and time.monotonic() < deadline:
+                    return value
+        except Exception as exc:
+            # Keep CLI availability on endpoint failures/invalid data.
+            # Cancellation (BaseException) is deliberately not swallowed.
+            logger.debug("Native VUE read failed; using CLI: %s", type(exc).__name__)
+        return None
+
+    @staticmethod
+    def _cli_power(key: str, service: str, remaining: float, deadline: float) -> float | None:
+        try:
+            cmd = [
+                DBUS_SEND,
+                "--system",
+                "--print-reply",
+                f"--dest={service}",
+                "/Ac/Power",
+                "com.victronenergy.BusItem.GetValue",
+            ]
+            # Repository-controlled argv; no shell interpolation or external command text.
+            res = subprocess.run(cmd, capture_output=True, text=True, timeout=remaining)  # nosec B603
+            if res.returncode == 0:
+                m = re.search(
+                    r"(?:double|int32|variant\s+(?:double|int32))\s+([-\d\.]+)", res.stdout
+                )
+                if m:
+                    value = float(m.group(1))
+                    if math.isfinite(value) and time.monotonic() < deadline:
+                        return value
+        except Exception as e:
+            logger.warning(f"Failed to update VUE sensor {key} via dbus-send: {e}")
+        return None
+
+    def _query_power(self, key: str, service: str) -> tuple[str, float | None, float]:
+        """Share one deadline across the native read and its CLI fallback."""
+        deadline = time.monotonic() + 2.0
+        if self._native_get is not None:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                return key, None, deadline
+            value = self._native_power(self._native_get, service, remaining, deadline)
+            if value is not None:
+                return key, value, deadline
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            return key, None, deadline
+        return key, self._cli_power(key, service, remaining, deadline), deadline
+
     def update_all(self, vue_sensors: dict[str, Any]) -> None:
-        """Update vue_sensors dictionary in-place from D-Bus."""
+        """Poll healthy channels normally and back off unavailable ones independently.
+
+        Failed or overdue reads retain the existing last-known cache value. They
+        never publish a new value or treat an unavailable measurement as zero.
+        """
         if not self._available:
             return
 
-        # 1. Update from dbus_fast/next proxies
-        for key, props in self._vue_proxies.items():
-            try:
-                power = props.Get("com.victronenergy.BusItem", "/Ac/Power")
-                val = getattr(power, "value", power)
-                vue_sensors[key] = float(val)
-            except Exception as e:
-                logger.warning(f"Failed to update VUE sensor {key} from D-Bus proxy: {e}")
-
-        # 2. Update from dbus-send services (parallel)
         if not self._vue_services:
             return
 
-        def _query_power(key: str, service: str) -> tuple[str, float | None]:
-            try:
-                cmd = [
-                    "dbus-send",
-                    "--system",
-                    "--print-reply",
-                    f"--dest={service}",
-                    "/Ac/Power",
-                    "com.victronenergy.BusItem.GetValue",
-                ]
-                res = subprocess.run(cmd, capture_output=True, text=True, timeout=2)
-                if res.returncode == 0:
-                    m = re.search(
-                        r"(?:double|int32|variant\s+(?:double|int32))\s+([-\d\.]+)", res.stdout
-                    )
-                    if m:
-                        return key, float(m.group(1))
-            except Exception as e:
-                logger.warning(f"Failed to update VUE sensor {key} via dbus-send: {e}")
-            return key, None
+        active_services = set(self._vue_services.values())
+        self._retry_state = {
+            service: retry
+            for service, retry in self._retry_state.items()
+            if service in active_services
+        }
+        due = self._due_services(time.monotonic())
+        if not due:
+            return
 
-        with ThreadPoolExecutor(max_workers=len(self._vue_services)) as pool:
-            futures = [
-                pool.submit(_query_power, key, svc) for key, svc in self._vue_services.items()
-            ]
+        with ThreadPoolExecutor(max_workers=len(due)) as pool:
+            futures = {
+                pool.submit(self._query_power, key, service): service
+                for key, service in due.items()
+            }
             for future in as_completed(futures):
-                key, value = future.result()
-                if value is not None:
-                    vue_sensors[key] = value
+                key, value, deadline = future.result()
+                self._record_read(
+                    vue_sensors, key, futures[future], value, deadline, time.monotonic()
+                )
+
+    def _due_services(self, now: float) -> dict[str, str]:
+        """Select channels whose normal poll or retry backoff has elapsed."""
+        return {
+            key: service
+            for key, service in self._vue_services.items()
+            if service not in self._retry_state or now >= self._retry_state[service][0]
+        }
+
+    def _record_read(
+        self,
+        vue_sensors: dict[str, Any],
+        key: str,
+        service: str,
+        value: float | None,
+        deadline: float,
+        completed_at: float,
+    ) -> None:
+        """Publish a fresh value or extend that service's retry backoff."""
+        if value is not None and completed_at < deadline:
+            vue_sensors[key] = value
+            if self._retry_state.pop(service, None) is not None:
+                logger.info("VUE sensor %s recovered; resuming normal polling", key)
+            return
+        previous = self._retry_state.get(service)
+        delay = (
+            VUE_RETRY_INITIAL_SECONDS
+            if previous is None
+            else min(previous[1] * 2, VUE_RETRY_MAX_SECONDS)
+        )
+        self._retry_state[service] = (completed_at + delay, delay)
+        if previous is None:
+            logger.warning("VUE sensor %s unavailable; backing off retries", key)

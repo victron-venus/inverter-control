@@ -11,15 +11,28 @@
 #   - SSH config with host 'Cerbo' pointing to Venus OS device
 #   - SSH key authentication configured
 #
-# Usage: ./deploy.sh [SSH_HOST]
+# Usage: [TARIFF_FILE=/path/to/tariff.json] ./deploy.sh [SSH_HOST]
+#        POWER_LIMIT_MIN=-2300 POWER_LIMIT_MAX=2250 ./deploy.sh [SSH_HOST]
+# Default tariff: deploy.local/tariff.json when present; TARIFF_FILE= disables it.
 #
 
-set -e
+set -eo pipefail
 
 SSH_HOST="${1:-Cerbo}"
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
+. "$SCRIPT_DIR/inverter_control/ssh_policy.sh"
 DEPLOY_DIR="/data/.inverter-control-deploy"
 SEPARATOR="=============================================="
+
+# Saving a private deployment tariff opts this checkout into provisioning it.
+# An explicitly empty override means preserve the device tariff. A broken link
+# still counts as a selection and must fail validation rather than be skipped.
+if [[ "${TARIFF_FILE+x}" != x ]]; then
+    TARIFF_FILE=""
+    if [[ -e "$SCRIPT_DIR/deploy.local/tariff.json" || -L "$SCRIPT_DIR/deploy.local/tariff.json" ]]; then
+        TARIFF_FILE="$SCRIPT_DIR/deploy.local/tariff.json"
+    fi
+fi
 
 echo "$SEPARATOR"
 echo "  Deploying Inverter Control to Venus OS"
@@ -53,7 +66,41 @@ if [[ "${PUSH_LOCAL_CONFIG:-}" = "" ]]; then
     fi
 fi
 
-tar \
+case "$PUSH_LOCAL_CONFIG" in
+    0|1) ;;
+    *) echo "ERROR: PUSH_LOCAL_CONFIG must be 0 or 1" >&2; exit 1 ;;
+esac
+
+# Validate explicit limits before SSH. Only canonical integers enter the remote
+# command; the updater validates the effective device configuration itself.
+REMOTE_POWER_LIMITS=""
+if [[ -n "${POWER_LIMIT_MIN+x}${POWER_LIMIT_MAX+x}" ]]; then
+    if [[ -z "${POWER_LIMIT_MIN+x}" || -z "${POWER_LIMIT_MAX+x}" ]]; then
+        echo "ERROR: set both POWER_LIMIT_MIN and POWER_LIMIT_MAX (integer watts)" >&2
+        exit 1
+    fi
+    limit_json=$(python3 "$SCRIPT_DIR/inverter_control/power_limits.py" \
+        --config-source defaults --min "$POWER_LIMIT_MIN" --max "$POWER_LIMIT_MAX" --check)
+    canonical_limits=$(printf '%s\n' "$limit_json" | python3 -c \
+        'import json,sys; limits=json.load(sys.stdin); print(int(limits["min"]), int(limits["max"]))')
+    read -r deployment_min deployment_max <<< "$canonical_limits"
+    REMOTE_POWER_LIMITS="POWER_LIMIT_MIN=$deployment_min POWER_LIMIT_MAX=$deployment_max "
+fi
+
+# Validate the selected tariff before SSH, then attach only its normalized content.
+DEPLOY_BUNDLE=$(mktemp -d)
+trap 'rm -rf "$DEPLOY_BUNDLE"' EXIT
+if [[ -n "${TARIFF_FILE:-}" ]]; then
+    echo "    Tariff: $TARIFF_FILE"
+    python3 "$SCRIPT_DIR/inverter_control/tariff.py" --stdin --normalize \
+        < "$TARIFF_FILE" > "$DEPLOY_BUNDLE/tariff-install.json"
+else
+    echo "    No deployment tariff selected - keeping device tariff"
+fi
+
+COPYFILE_DISABLE=1 tar \
+    --no-xattrs \
+    --exclude='._*' \
     --exclude='.git' \
     --exclude='__pycache__' \
     --exclude='*.pyc' \
@@ -65,10 +112,16 @@ tar \
     --exclude='.venv' \
     --exclude='.mcp.json' \
     --exclude='build' \
-    -czf - -C "$SCRIPT_DIR" . \
-    | ssh "$SSH_HOST" "set -e; rm -rf $DEPLOY_DIR; mkdir -p $DEPLOY_DIR; \
+    --exclude='deploy.local' \
+    --exclude='electricity-tariff.json' \
+    --exclude='tariff-install.json' \
+    -cf "$DEPLOY_BUNDLE/source.tar" -C "$SCRIPT_DIR" .
+if [[ -n "${TARIFF_FILE:-}" ]]; then
+    tar -rf "$DEPLOY_BUNDLE/source.tar" -C "$DEPLOY_BUNDLE" ./tariff-install.json
+fi
+gzip -c "$DEPLOY_BUNDLE/source.tar" | ssh_with_key_policy "$SSH_HOST" "set -e; rm -rf $DEPLOY_DIR; mkdir -p $DEPLOY_DIR; \
         tar -xz -C $DEPLOY_DIR --strip-components=1; \
-        PUSH_LOCAL_CONFIG="${PUSH_LOCAL_CONFIG:-0}" sh $DEPLOY_DIR/update.sh; \
+        ${REMOTE_POWER_LIMITS}PUSH_LOCAL_CONFIG='$PUSH_LOCAL_CONFIG' sh $DEPLOY_DIR/update.sh; \
         waited=0; while [ \$waited -lt 15 ] && ! [ -f /run/inverter-control/heartbeat ]; do sleep 1; waited=\$((waited + 1)); done; \
         rm -rf $DEPLOY_DIR"
 
@@ -76,7 +129,7 @@ tar \
 echo ">>> Service status:"
 for i in $(seq 1 15); do
     sleep 1
-    STATUS="$(ssh "$SSH_HOST" "svstat /service/inverter-control 2>&1")" \
+    STATUS="$(ssh_with_key_policy "$SSH_HOST" "svstat /service/inverter-control 2>&1")" \
         && printf '%s\n' "$STATUS" && break
     [[ "$i" == "15" ]] && echo "$STATUS" && exit 1
 done

@@ -7,7 +7,6 @@ import unittest
 from inverter_control.logic import (
     SetpointCalculator,
     SystemState,
-    do_not_supply_charger_strategy,
     house_support_strategy,
     limit_to_ev_strategy,
     no_feed_strategy,
@@ -145,6 +144,48 @@ class TestLogic(unittest.TestCase):
         state.gt = 100
         state.prefiltered_gt = 100.0
         self.assertLess(calculator.calculate(state).setpoint, 100)
+
+    def test_recorded_raw_grid_reversals_do_not_break_filtered_hold(self):
+        """The observed 162 -> 148 -> 163 W pulse must stay at 162 W."""
+        calculator = SetpointCalculator({"CREEP_RATE": 0.0})
+        state = self.get_base_state()
+        state.previous_setpoint = 162
+        commands = []
+
+        # Cerbo observations: both derivative triggers occur while the
+        # background filter remains inside the configured -50/+30 W band.
+        for raw_grid, filtered_grid in ((-60, -49), (-6, -49), (-63, -38)):
+            state.gt = raw_grid
+            state.prefiltered_gt = filtered_grid
+            result = calculator.calculate(state)
+            commands.append(result.setpoint)
+            state.previous_setpoint = result.setpoint
+            self.assertNotIn("[D:", result.flags)
+            self.assertNotIn("[B:", result.flags)
+
+        self.assertEqual(commands, [162, 162, 162])
+
+    def test_default_creep_rounding_hold_is_not_overridden_by_derivative(self):
+        """A one-watt creep request still holds after 90% integer convergence."""
+        for raw_grid, filtered_grid, prior_raw, prior_creep, expected_creep in (
+            (6, 5, -60, 1.0, 1.5),
+            (-6, -5, 60, 0.0, -1.0),
+        ):
+            with self.subTest(filtered_grid=filtered_grid):
+                calculator = SetpointCalculator({})
+                calculator.prev_effective_gt = prior_raw
+                calculator._normal_state["creep_accumulator"] = prior_creep
+                state = self.get_base_state()
+                state.previous_setpoint = 162
+                state.gt = raw_grid
+                state.prefiltered_gt = filtered_grid
+
+                result = calculator.calculate(state)
+
+                self.assertEqual(result.setpoint, 162)
+                self.assertEqual(calculator._normal_state["creep_accumulator"], expected_creep)
+                self.assertNotIn("[D:", result.flags)
+                self.assertNotIn("[B:", result.flags)
 
     def test_creep_export(self):
         """Creep should decrease discharge when consistently exporting in deadband"""
@@ -287,6 +328,24 @@ class TestLogic(unittest.TestCase):
         self.assertGreater(result.setpoint, 0)
         self.assertIn("[CHG]", result.flags)
 
+    def test_tou_blocks_force_charge_but_preserves_solar_and_discharge_protection(self):
+        state = self.get_base_state()
+        state.charge_battery = True
+        state.charge_battery_blocked = True
+        state.only_charging = True
+        state.gt = 1000
+
+        result = self.calculator.calculate(state)
+        self.assertEqual(result.setpoint, 0)  # only_charging still forbids battery discharge.
+        self.assertIn("[CHG:TOU]", result.flags)
+        self.assertNotIn("[CHG]", result.flags)
+
+        state.pv_inverter_total = 500
+        state.no_feed = True
+        result = self.calculator.calculate(state)
+        self.assertGreater(result.setpoint, 0)  # Absorbing solar is not forced grid charging.
+        self.assertLess(result.setpoint, 500)
+
     def test_software_fuse_delta_limit(self):
         """Verify that setpoint changes are clamped by SETPOINT_DELTA_LIMIT"""
         state = self.get_base_state()
@@ -299,6 +358,15 @@ class TestLogic(unittest.TestCase):
         self.assertLess(result.setpoint, 0)
         # Should hit delta limit
         self.assertIn("[!Δ", result.flags)
+
+    def test_absolute_limits_win_when_previous_manual_output_is_outside_range(self):
+        for previous, expected in ((5000, 2250), (-5000, -2300)):
+            with self.subTest(previous=previous):
+                state = self.get_base_state()
+                state.previous_setpoint = previous
+                state.prefiltered_gt = 0
+                result = self.calculator.calculate(state)
+                self.assertEqual(result.setpoint, expected)
 
     def test_ev_exclusion(self):
         """Verify that EV power is subtracted from grid when do_not_supply_charger is ON"""
@@ -477,6 +545,20 @@ class TestLogic(unittest.TestCase):
         # abs(-30) < 100 brake zone → D-term fires
         # brake = -(-110) * 0.3 = +33 (slow down the correction)
         self.assertIn("[D:", result2.flags)
+
+        # A flag alone would pass even if the computed brake were discarded.
+        # Replay the same two observations with zero derivative gain and require
+        # the +33 W correction to reach output through 0.9 convergence (30 W).
+        unbraked = SetpointCalculator({**self.config, "D_GAIN": 0.0})
+        reference = self.get_base_state()
+        reference.previous_setpoint = 500
+        reference.gt = 80
+        reference.filtered_gt = 80.0
+        unbraked.calculate(reference)
+        reference.gt = -30
+        reference.filtered_gt = -30.0
+        result_without_brake = unbraked.calculate(reference)
+        self.assertEqual(result2.setpoint, result_without_brake.setpoint + 30)
 
     def test_d_term_no_brake_outside_zone(self):
         """When gt is far from zero, D-term should not fire even if moving fast."""
@@ -690,8 +772,8 @@ class TestLimitToEvStrategy(unittest.TestCase):
         assert result == -1380
 
 
-class TestDoNotSupplyChargerStrategy(unittest.TestCase):
-    """Test do_not_supply_charger_strategy: prevents battery from powering EV charger"""
+class TestEVExclusion(unittest.TestCase):
+    """EV exclusion removes the car load, not the ability to supply the house."""
 
     def _state(self, **kwargs):
         defaults = {
@@ -718,46 +800,78 @@ class TestDoNotSupplyChargerStrategy(unittest.TestCase):
         defaults.update(kwargs)
         return SystemState(**defaults)
 
-    def test_active_ev_charging_limits_discharge(self):
-        state = self._state(do_not_supply_charger=True, ev_power=1500, mppt_total=2000)
-        # Current setpoint discharges at -2500 (exceeding solar), should cap at -1880
-        result, flags = do_not_supply_charger_strategy(state, -2500, efficiency=1.0, solar_offset=0)
-        assert result == -2000
-        assert "[NoEV:" in flags
+    def test_battery_can_supply_house_while_measured_ev_load_is_excluded(self):
+        state = self._state(gt=10000, do_not_supply_charger=True, ev_power=9000)
+        result = SetpointCalculator({}).calculate(state)
+        self.assertEqual(result.filtered_gt, 1000)
+        self.assertEqual(result.setpoint, -630)
+        self.assertIn("[EV:9000]", result.flags)
 
-    def test_active_no_ev_charging(self):
-        state = self._state(do_not_supply_charger=True, ev_power=50, mppt_total=2000)
-        result, flags = do_not_supply_charger_strategy(state, -2500, efficiency=1.0, solar_offset=0)
-        assert result == -2500
-        assert flags == ""
+    def test_known_ev_matches_equivalent_house_only_grid(self):
+        for solar in (0, 1000, 3000):
+            for house in (500, 1500):
+                for ev in (200, 9000):
+                    with self.subTest(solar=solar, house=house, ev=ev):
+                        measured = SetpointCalculator({}).calculate(
+                            self._state(
+                                gt=house + ev,
+                                prefiltered_gt=house + ev,
+                                derived_gt=house + ev,
+                                mppt_total=solar,
+                                do_not_supply_charger=True,
+                                ev_power=ev,
+                            )
+                        )
+                        house_only = SetpointCalculator({}).calculate(
+                            self._state(
+                                gt=house,
+                                prefiltered_gt=house,
+                                derived_gt=house,
+                                mppt_total=solar,
+                            )
+                        )
+                        self.assertEqual(measured.setpoint, house_only.setpoint)
+                        self.assertEqual(measured.filtered_gt, house_only.filtered_gt)
 
-    def test_inactive(self):
-        state = self._state(do_not_supply_charger=False, ev_power=1500, mppt_total=2000)
-        result, flags = do_not_supply_charger_strategy(state, -2500, efficiency=1.0, solar_offset=0)
-        assert result == -2500
-        assert flags == ""
-
-    def test_active_within_solar_limit(self):
-        state = self._state(do_not_supply_charger=True, ev_power=1500, mppt_total=2000)
-        result, flags = do_not_supply_charger_strategy(state, -1000, efficiency=1.0, solar_offset=0)
-        assert result == -1000
-        assert flags == ""
-
-    def test_active_zero_solar(self):
-        state = self._state(do_not_supply_charger=True, ev_power=1500, mppt_total=0)
-        result, _flags = do_not_supply_charger_strategy(
-            state, -1000, efficiency=1.0, solar_offset=0
+    def test_only_charging_still_prevents_house_battery_discharge(self):
+        result = SetpointCalculator({}).calculate(
+            self._state(gt=10000, do_not_supply_charger=True, ev_power=9000, only_charging=True)
         )
-        # max_ac_output = max(0, 0-0) = 0, min_setpoint = 0
-        assert result == 0
+        self.assertEqual(result.setpoint, 0)
+        self.assertIn("[OC:", result.flags)
 
-    def test_with_solar_offset(self):
-        state = self._state(do_not_supply_charger=True, ev_power=1500, mppt_total=2000)
-        result, _flags = do_not_supply_charger_strategy(
-            state, -2500, efficiency=1.0, solar_offset=60
+    def test_only_charging_retains_solar_output_limit(self):
+        result = SetpointCalculator({}).calculate(
+            self._state(
+                gt=14000,
+                do_not_supply_charger=True,
+                ev_power=9000,
+                only_charging=True,
+                mppt_total=1000,
+            )
         )
-        # max_ac_output = max(0, 2000-60) = 1940
-        assert result == -1940
+        self.assertGreaterEqual(result.setpoint, -880)
+        self.assertLess(result.setpoint, 0)
+
+    def test_no_feed_retains_its_target_with_ev_excluded(self):
+        result = SetpointCalculator({}).calculate(
+            self._state(
+                gt=10000,
+                do_not_supply_charger=True,
+                ev_power=9000,
+                no_feed=True,
+                pv_inverter_total=500,
+            )
+        )
+        self.assertEqual(result.setpoint, 450)
+        self.assertIn("[NF]", result.flags)
+
+    def test_below_detection_threshold_matches_ordinary_control(self):
+        actual = SetpointCalculator({}).calculate(
+            self._state(gt=1000, do_not_supply_charger=True, ev_power=50)
+        )
+        expected = SetpointCalculator({}).calculate(self._state(gt=1000))
+        self.assertEqual(actual, expected)
 
 
 class TestGridSmoothingWithHome(unittest.TestCase):
@@ -1051,10 +1165,16 @@ class TestPrefilteredGrid(unittest.TestCase):
             self.assertEqual(result.setpoint, -500)
             self.assertEqual(calc._normal_state["creep_accumulator"], 0.0)
 
-    def test_burst_cannot_bypass_solar_only_or_ev_discharge_caps(self):
+    def test_burst_cannot_bypass_explicit_only_charging_cap(self):
         cases = (
             {"only_charging": True, "gt": 500, "prefiltered_gt": 0},
-            {"do_not_supply_charger": True, "ev_power": 1500, "gt": 2000, "prefiltered_gt": 1500},
+            {
+                "do_not_supply_charger": True,
+                "only_charging": True,
+                "ev_power": 1500,
+                "gt": 2000,
+                "prefiltered_gt": 1500,
+            },
         )
         for case in cases:
             with self.subTest(case=case):
@@ -1079,8 +1199,10 @@ class TestPrefilteredGrid(unittest.TestCase):
     def test_d_term_cannot_bypass_solar_only_cap(self):
         calc = SetpointCalculator({"EMA_ALPHA": 1.0})
         calc.prev_effective_gt = -80
-        result = calc.calculate(self.state(gt=0, prefiltered_gt=0, only_charging=True))
-        self.assertIn("[D:-24]", result.flags)
+        # The +30 W boundary is outside the strict deadband hold, so D
+        # remains active and its discharge request must respect the cap.
+        result = calc.calculate(self.state(gt=30, prefiltered_gt=30, only_charging=True))
+        self.assertIn("[D:-33]", result.flags)
         self.assertEqual(result.setpoint, 0)
 
 
