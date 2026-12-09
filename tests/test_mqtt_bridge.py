@@ -5,6 +5,7 @@ Unit tests for MQTT Bridge
 import json
 import os
 import sys
+from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
 import pytest
@@ -84,8 +85,10 @@ class TestMQTTBridge:
         mock_mqtt.Client.return_value = mock_client
 
         bridge = mqtt_bridge.MQTTBridge()
+        bridge._connected = True
         bridge.disconnect()
 
+        assert bridge.connected is False
         mock_client.loop_stop.assert_called_once()
         mock_client.disconnect.assert_called_once()
 
@@ -96,8 +99,8 @@ class TestMQTTBridge:
         mock_client = MagicMock()
         mock_mqtt.Client.return_value = mock_client
 
-        bridge = mqtt_bridge.MQTTBridge(prefix="test")
         with patch("inverter_control.config.PORTAL_ID", "portal123"):
+            bridge = mqtt_bridge.MQTTBridge(prefix="test")
             bridge._on_connect(mock_client, None, None, 0)
 
         assert bridge._connected is True
@@ -105,8 +108,15 @@ class TestMQTTBridge:
         mock_client.subscribe.assert_any_call("test/cmd/#")
         mock_client.subscribe.assert_any_call("test/alert/ack")
         mock_client.subscribe.assert_any_call("solar/forecast")
-        assert mock_client.subscribe.call_count == 3
-        mock_client.publish.assert_called_once_with("test/portal", "portal123", qos=0, retain=True)
+        mock_client.subscribe.assert_any_call("solar_forecast/portal123/forecast_json", qos=1)
+        mock_client.subscribe.assert_any_call("solar_forecast/portal123/pre_charge_request", qos=1)
+        assert mock_client.subscribe.call_count == 5
+        mock_client.publish.assert_any_call("test/portal", "portal123", qos=0, retain=True)
+        assert mock_client.publish.call_count == 2
+        topic, payload = mock_client.publish.call_args.args
+        assert topic == "test/setpoint_override"
+        assert json.loads(payload) == {"value": None, "last_error": None, "request_id": None}
+        assert mock_client.publish.call_args.kwargs == {"qos": 1, "retain": True}
 
     @patch("inverter_control.mqtt_bridge.MQTT_AVAILABLE", True)
     @patch("inverter_control.mqtt_bridge.mqtt")
@@ -119,7 +129,8 @@ class TestMQTTBridge:
         with patch("inverter_control.config.PORTAL_ID", "your_portal_id"):
             bridge._on_connect(mock_client, None, None, 0)
 
-        mock_client.publish.assert_not_called()
+        mock_client.publish.assert_called_once()
+        assert mock_client.publish.call_args.args[0] == "test/setpoint_override"
 
     @pytest.mark.parametrize("connection_attempt", [1, 2])
     @patch("inverter_control.mqtt_bridge.MQTT_AVAILABLE", True)
@@ -143,8 +154,13 @@ class TestMQTTBridge:
             with patch("inverter_control.config.PORTAL_ID", "your_portal_id"):
                 bridge._on_connect(mock_client, None, None, 0)
             bridge.flush()
-            mock_client.publish.assert_called_once()
-            args, kwargs = mock_client.publish.call_args
+            notifications = [
+                item
+                for item in mock_client.publish.call_args_list
+                if item.args[0] == "test/notifications"
+            ]
+            assert len(notifications) == 1
+            args, kwargs = notifications[0]
             assert args[0] == "test/notifications"
             assert json.loads(args[1])["id"] == pending.id
             assert kwargs == {"qos": 0, "retain": False}
@@ -160,7 +176,7 @@ class TestMQTTBridge:
 
         bridge = mqtt_bridge.MQTTBridge()
         bridge._connected = True
-        bridge._on_disconnect(mock_client, None, 0)
+        bridge._on_disconnect(mock_client, None, None, 0)
 
         assert bridge._connected is False
 
@@ -171,13 +187,14 @@ class TestMQTTBridge:
         mock_client = MagicMock()
         mock_mqtt.Client.return_value = mock_client
 
-        bridge = mqtt_bridge.MQTTBridge()
+        bridge = mqtt_bridge.MQTTBridge(prefix="test")
         callback = MagicMock()
         bridge.register_callback("toggle", callback)
 
         mock_msg = MagicMock()
         mock_msg.topic = "test/cmd/toggle"
         mock_msg.payload = b'{"entity": "switch.test"}'
+        mock_msg.retain = False
 
         bridge._on_message(mock_client, None, mock_msg)
 
@@ -190,17 +207,42 @@ class TestMQTTBridge:
         mock_client = MagicMock()
         mock_mqtt.Client.return_value = mock_client
 
-        bridge = mqtt_bridge.MQTTBridge()
+        bridge = mqtt_bridge.MQTTBridge(prefix="test")
         callback = MagicMock()
         bridge.register_callback("press", callback)
 
         mock_msg = MagicMock()
         mock_msg.topic = "test/cmd/press"
         mock_msg.payload = b"raw_value"
+        mock_msg.retain = False
 
         bridge._on_message(mock_client, None, mock_msg)
 
         callback.assert_called_once_with({"value": "raw_value"})
+
+    @pytest.mark.parametrize(
+        "retained,size,accepted",
+        [(False, 100_000, True), (False, 100_001, False), (True, 2, False)],
+    )
+    @patch("inverter_control.mqtt_bridge.MQTT_AVAILABLE", True)
+    @patch("inverter_control.mqtt_bridge.mqtt")
+    def test_tariff_command_rejects_retained_and_oversized_before_parsing(
+        self, mock_mqtt, retained, size, accepted
+    ):
+        bridge = mqtt_bridge.MQTTBridge(prefix="test")
+        callback = MagicMock()
+        bridge.register_callback("electricity_tariff", callback)
+        message = MagicMock(
+            topic="test/cmd/electricity_tariff", payload=b"{}" + b" " * (size - 2), retain=retained
+        )
+        with patch.object(bridge, "_parse_payload", wraps=bridge._parse_payload) as parse:
+            bridge._on_message(mock_mqtt.Client.return_value, None, message)
+        if accepted:
+            parse.assert_called_once()
+            callback.assert_called_once_with({})
+        else:
+            parse.assert_not_called()
+            callback.assert_not_called()
 
     @patch("inverter_control.mqtt_bridge.MQTT_AVAILABLE", True)
     @patch("inverter_control.mqtt_bridge.mqtt")
@@ -267,8 +309,6 @@ class TestMQTTBridge:
         mock_client.publish.assert_called_once()
         call_args = mock_client.publish.call_args
         assert call_args[0][0] == "test/state"
-        import json
-
         assert json.loads(call_args[0][1]) == state
         assert call_args[1]["qos"] == 0
         assert call_args[1]["retain"] is True
@@ -344,6 +384,196 @@ class TestGetMqttBridge:
         """Test get_mqtt_bridge returns None when MQTT unavailable"""
         bridge = mqtt_bridge.get_mqtt_bridge()
         assert bridge is None
+
+
+@pytest.fixture
+def mocked_bridge():
+    """Exercise real dispatch and persistence without connecting to a broker."""
+    with patch("inverter_control.mqtt_bridge.mqtt.Client") as factory:
+        bridge = mqtt_bridge.MQTTBridge(prefix="test")
+        yield bridge, factory.return_value
+        bridge.disconnect()
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "toggle",
+        "press",
+        "setpoint",
+        "setpoint_override",
+        "dry_run",
+        "limits",
+        "ess_mode",
+        "loop_interval",
+        "electricity_tariff",
+    ],
+)
+def test_reconnect_never_replays_retained_control_commands(mocked_bridge, command):
+    bridge, client = mocked_bridge
+    callback = MagicMock()
+    bridge.register_callback(command, callback)
+    payload = {"entity": "charge_battery", "state": "on", "value": 2200}
+    message = SimpleNamespace(
+        topic=f"test/cmd/{command}", payload=json.dumps(payload).encode(), retain=True
+    )
+    for _ in range(2):
+        bridge._on_connect(client, None, None, 0)
+        bridge._on_message(client, None, message)
+        bridge._on_disconnect(client, None, None, 0)
+    callback.assert_not_called()
+
+    message.retain = False
+    bridge._on_connect(client, None, None, 0)
+    bridge._on_message(client, None, message)
+    callback.assert_called_once_with(payload)
+
+
+@pytest.mark.parametrize("topic", ["other/cmd/toggle", "test/cmd/nested/toggle", "test/toggle"])
+def test_command_requires_its_exact_namespace(mocked_bridge, topic):
+    bridge, client = mocked_bridge
+    callback = MagicMock()
+    bridge.register_callback("toggle", callback)
+    bridge._on_message(client, None, SimpleNamespace(topic=topic, payload=b"{}", retain=False))
+    callback.assert_not_called()
+
+
+@pytest.mark.parametrize("payload", [b"[]", b"null", b"true", b"23", b'"string"'])
+def test_non_object_json_cannot_trigger_payload_ignoring_commands(mocked_bridge, payload):
+    bridge, client = mocked_bridge
+    for command in ("dry_run", "ess_mode"):
+        callback = MagicMock()
+        bridge.register_callback(command, callback)
+        message = SimpleNamespace(topic=f"test/cmd/{command}", payload=payload, retain=False)
+        bridge._on_message(client, None, message)
+        callback.assert_not_called()
+
+
+@pytest.mark.parametrize("topic", ["test/cmd/toggle", "test/alert/ack", "solar/forecast"])
+def test_mqtt_limit_counts_bytes_before_decoding(mocked_bridge, topic):
+    bridge, client = mocked_bridge
+    # Fits in 4096 Unicode characters, exceeds 4096 encoded bytes.
+    payload = json.dumps({"site_id": "é" * 2100}, ensure_ascii=False).encode("utf-8")
+    message = SimpleNamespace(topic=topic, payload=payload, retain=False)
+    with (
+        patch.object(bridge, "_parse_payload") as parse,
+        patch.object(bridge, "_handle_forecast") as forecast,
+        patch.object(bridge, "_handle_acknowledgment") as acknowledgment,
+    ):
+        bridge._on_message(client, None, message)
+        parse.assert_not_called()
+        forecast.assert_not_called()
+        acknowledgment.assert_not_called()
+
+
+@pytest.mark.parametrize("payload", [b'{"today_kwh":NaN}', b'{"today_kwh":true}', b"[]", b"\xff"])
+def test_invalid_forecast_never_reaches_callback(mocked_bridge, payload):
+    bridge, client = mocked_bridge
+    callback = MagicMock()
+    bridge.register_callback("forecast", callback)
+    bridge._on_message(
+        client, None, SimpleNamespace(topic="solar/forecast", payload=payload, retain=True)
+    )
+    callback.assert_not_called()
+
+
+def test_rejected_connack_does_not_publish_or_subscribe(mocked_bridge):
+    from paho.mqtt.packettypes import PacketTypes
+    from paho.mqtt.reasoncodes import ReasonCode
+
+    bridge, client = mocked_bridge
+    bridge._connected = True
+    with patch.object(bridge, "resend_unacknowledged_alerts") as resend:
+        bridge._on_connect(client, None, None, ReasonCode(PacketTypes.CONNACK, "Not authorized"))
+    assert bridge.connected is False
+    client.subscribe.assert_not_called()
+    client.publish.assert_not_called()
+    resend.assert_not_called()
+
+
+def test_v2_disconnect_logs_reason_not_flags(mocked_bridge, caplog):
+    from paho.mqtt.client import DisconnectFlags
+    from paho.mqtt.packettypes import PacketTypes
+    from paho.mqtt.reasoncodes import ReasonCode
+
+    bridge, client = mocked_bridge
+    bridge._connected = True
+    bridge._on_disconnect(client, None, DisconnectFlags(False), ReasonCode(PacketTypes.DISCONNECT))
+    assert bridge.connected is False
+    assert "unexpectedly" not in caplog.text
+    bridge._on_disconnect(
+        client, None, DisconnectFlags(True), ReasonCode(PacketTypes.DISCONNECT, "Not authorized")
+    )
+    assert "Not authorized" in caplog.text
+
+
+@pytest.mark.parametrize("failure", [None, "loop_stop", "disconnect"])
+def test_connect_callback_finishing_during_shutdown_cannot_restore_connected(
+    mocked_bridge, failure
+):
+    bridge, client = mocked_bridge
+
+    def finish_callback():
+        bridge._on_connect(client, None, None, 0)
+        assert bridge.connected is True  # The pending callback really ran.
+        if failure == "loop_stop":
+            raise RuntimeError("network thread stop failed")
+
+    client.loop_stop.side_effect = finish_callback
+    if failure == "disconnect":
+        client.disconnect.side_effect = RuntimeError("socket disconnect failed")
+    try:
+        if failure:
+            with pytest.raises(RuntimeError):
+                bridge.disconnect()
+        else:
+            bridge.disconnect()
+        assert bridge.connected is False
+        assert bridge._stop_event.is_set()
+        client.publish.reset_mock()
+        bridge.publish_state({"booleans": {"charge_battery": False}})
+        client.publish.assert_not_called()
+        assert bridge._publish_queue.empty()
+    finally:
+        client.loop_stop.side_effect = None
+        client.disconnect.side_effect = None
+
+
+def test_lost_precharge_ack_retry_and_restart_do_not_repeat_intent(mocked_bridge, tmp_path):
+    from test_precharge_notification import request
+
+    from inverter_control.precharge import PrechargeInbox
+
+    bridge, client = mocked_bridge
+    path = tmp_path / "precharge.json"
+    inbox = PrechargeInbox(path)
+    accepted = MagicMock()
+    bridge.register_callback("pre_charge", lambda p: inbox.handle(p, lambda: False, accepted))
+    message = SimpleNamespace(
+        topic=f"{bridge.forecast_prefix}/pre_charge_request",
+        payload=json.dumps(request()).encode(),
+        retain=False,
+    )
+    client.publish.side_effect = OSError("connection lost before application ACK")
+    bridge._on_message(client, None, message)
+    accepted.assert_called_once()
+
+    # Reconnect/restart reuses the durable inbox even when the sender never saw ACK.
+    inbox = PrechargeInbox(path)
+    client.publish.side_effect = None
+    bridge._on_message(client, None, message)
+    accepted.assert_called_once()
+    topic, raw = client.publish.call_args.args
+    ack = json.loads(raw)
+    assert topic == f"{bridge.forecast_prefix}/pre_charge_ack/test-day"
+    assert (ack["status"], ack["original_status"]) == ("duplicate", "accepted")
+    assert client.publish.call_args.kwargs == {"qos": 1, "retain": False}
+
+    message.retain = True
+    client.publish.reset_mock()
+    bridge._on_message(client, None, message)
+    accepted.assert_called_once()
+    client.publish.assert_not_called()
 
 
 if __name__ == "__main__":

@@ -9,7 +9,15 @@
     "version",
     "gitHubInfo",
     "local_config.example.py",
-    "uv.lock"
+    "uv.lock",
+    "install.py",
+    "runtime_python.py",
+    "scripts",
+    "deploy.sh",
+    ".pre-commit-config.yaml",
+    ".release-package.json",
+    ".release-policy.json",
+    ".github"
   ],
   "include": [
     "main.py",
@@ -28,6 +36,28 @@
     "uv.lock",
     "mqtt.yaml",
     "README.md",
-    "LICENSE"
+    "CHANGELOG.md",
+    "CONTRIBUTING.md",
+    "CODE_OF_CONDUCT.md",
+    "GOVERNANCE.md",
+    "ROADMAP.md",
+    "ARCHITECTURE.md",
+    "SECURITY.md",
+    "RELEASING.md",
+    "docs",
+    "LICENSE",
+    ".python-version",
+    "LOGIC.md",
+    ".bestpractices.json",
+    "install.py",
+    "runtime_python.py",
+    "deploy.sh",
+    "scripts",
+    "Makefile",
+    "tests",
+    ".pre-commit-config.yaml",
+    ".release-package.json",
+    ".release-policy.json",
+    ".github"
   ]
 }

@@ -5,28 +5,19 @@ All configurable parameters in one place
 """
 
 import functools
+import logging
 import os
-import subprocess
 
-# =============================================================================
-# LOCAL CONFIG (imported from local_config.py - not tracked by git)
-# =============================================================================
-try:
-    from local_config import (  # pylint: disable=unused-import
-        HA_DUMP_LOADS,
-        HA_SENSORS,
-        HA_TOKEN,
-        HA_URL,
-        VUE_SENSORS,
-    )
-except ImportError:
-    # Fallback for development or if local_config.py doesn't exist
-    print("WARNING: local_config.py not found! Copy local_config.example.py to local_config.py")
-    HA_URL = "http://localhost:8123"  # nosec B310 — local dev fallback
-    HA_TOKEN = "your_token_here"
-    HA_SENSORS = {}
-    VUE_SENSORS = {}
-    HA_DUMP_LOADS = []
+# Subprocess calls below use argument vectors with shell=False.
+import subprocess  # nosec B404
+from pathlib import Path
+
+from inverter_control.control_flags import get_control_toggle_config
+from inverter_control.credentials import read_bearer_token
+from inverter_control.power_limits import DEFAULT_MAX, DEFAULT_MIN, load_power_limits
+from inverter_control.tariff import DEFAULT_FILE, load_tariff
+
+logger = logging.getLogger("inverter-control")
 
 
 def _import_local_config(name: str, default=""):
@@ -37,6 +28,50 @@ def _import_local_config(name: str, default=""):
         return getattr(local_config, name, default)
     except (ImportError, AttributeError):
         return default
+
+
+# =============================================================================
+# LOCAL CONFIG (imported from local_config.py - not tracked by git)
+# =============================================================================
+try:
+    from local_config import (  # pylint: disable=unused-import
+        HA_DUMP_LOADS,
+        HA_SENSORS,
+        HA_URL,
+        VUE_SENSORS,
+    )
+
+    HA_TOKEN = _import_local_config("HA_TOKEN", "")
+except ImportError:
+    # Fallback for development or if local_config.py doesn't exist
+    logger.warning("local_config.py not found! Copy local_config.example.py to local_config.py")
+    HA_URL = "http://localhost:8123"  # nosec B310 — local dev fallback
+    # Documented placeholder; not an authentication credential.
+    HA_TOKEN = "your_token_here"  # nosec B105
+    HA_SENSORS = {}
+    VUE_SENSORS = {}
+    HA_DUMP_LOADS = []
+
+
+# A selected file is authoritative. Failure must not silently reuse an old
+# inline token. Read once at startup; rotation uses atomic replacement/restart.
+HA_TOKEN_FILE = _import_local_config("HA_TOKEN_FILE", "")
+if not isinstance(HA_TOKEN_FILE, str):
+    raise TypeError("HA_TOKEN_FILE must be a string")
+if HA_TOKEN_FILE:
+    HA_TOKEN = read_bearer_token(HA_TOKEN_FILE)
+
+
+def _setup_boolean(name: str, default: bool):
+    """Read a persistent SetupHelper option without executing configuration text."""
+    path = Path("/data/setupOptions/inverter-control") / name
+    try:
+        value = path.read_text().strip().lower()
+    except FileNotFoundError:
+        return default
+    if value not in ("true", "false", "1", "0"):
+        raise ValueError(f"{path} must contain true or false")
+    return value in ("true", "1")
 
 
 # =============================================================================
@@ -75,11 +110,11 @@ ENABLE_ACLOADS = True  # AC load monitoring via D-Bus acload services
 ENABLE_HA = True  # Home Assistant integration (net_usage sensor, dump load control)
 
 # Auto-disable all HA features if no valid token configured
-if HA_TOKEN in ("", "your_token_here", None):
+if HA_TOKEN in ("", "your_token_here", "your_long_lived_access_token_here", None):
     ENABLE_HA = False
     ENABLE_ACLOADS = False
     # EV and WATER are D-Bus based and do NOT require Home Assistant
-    print("INFO: Home Assistant disabled (no valid HA_TOKEN in local_config.py)")
+    logger.info("Home Assistant disabled (no configured bearer token)")
 
 # =============================================================================
 # MQTT BRIDGE (for remote web dashboard)
@@ -163,7 +198,7 @@ WEBHOOK_SERVER_PORT = 8081
 
 # =============================================================================
 # TIME-OF-USE EXPENSIVE WINDOW (local hours)
-# Forecast pre-charge is suppressed while inside the window so the battery
+# Forecast pre-charge and charge_battery are suppressed inside the window so the battery
 # never force-charges from expensive grid power. Set both to -1 to disable.
 # Handles windows that wrap midnight (e.g. 22 -> 6).
 # Resolution order: local_config.py -> environment variable -> default.
@@ -175,9 +210,13 @@ def _tou_hour(name: str, default: int) -> int:
     raw = _import_local_config(name, None)
     if raw is None or str(raw).strip() == "":
         raw = os.environ.get(name, "")
+    # int(-1.5) would truncate to -1 and silently disable the window; a
+    # fractional hour is not a valid GX setting, so keep the safe default.
+    if isinstance(raw, float) and not raw.is_integer():
+        return default
     try:
         return int(raw)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return default
 
 
@@ -212,10 +251,12 @@ def _detect_portal_id() -> str:
       4. Placeholder stub, so non-Venus systems (tests, local dev) still work
     """
     try:
-        portal_id = subprocess.check_output(["/sbin/get-unique-id"], text=True, timeout=5).strip()
+        # Repository-controlled argv; no shell interpolation or external command text.
+        portal_id = subprocess.check_output(["/sbin/get-unique-id"], text=True, timeout=5).strip()  # nosec B603
         if portal_id:
             return portal_id
     except (OSError, subprocess.SubprocessError):
+        # Development hosts lack Venus OS identity tooling; try their network ID.
         pass
     try:
         with open("/sys/class/net/eth0/address", encoding="utf-8") as f:
@@ -223,6 +264,7 @@ def _detect_portal_id() -> str:
             if portal_id:
                 return portal_id
     except OSError:
+        # Hosts without eth0 can supply the identity through PORTAL_ID below.
         pass
     portal_id = os.environ.get("PORTAL_ID")
     if portal_id:
@@ -239,8 +281,12 @@ def __getattr__(name: str):
 
 
 # Power limits for outlet protection (Watts)
-POWER_LIMIT_MAX = 2250  # Maximum feed-in (positive = charging battery)
-POWER_LIMIT_MIN = -2300  # Maximum export (negative = discharging to grid)
+_power_limits = load_power_limits(
+    _import_local_config("POWER_LIMIT_MIN", DEFAULT_MIN),
+    _import_local_config("POWER_LIMIT_MAX", DEFAULT_MAX),
+)
+POWER_LIMIT_MIN = _power_limits["min"]  # Export or discharge uses negative watts.
+POWER_LIMIT_MAX = _power_limits["max"]  # Import or charge uses positive watts.
 
 # Control loop timing
 LOOP_INTERVAL = 0.33  # seconds (3 times per second)
@@ -263,9 +309,33 @@ USE_NATIVE_DBUS = os.environ.get("USE_NATIVE_DBUS", "1").lower() not in ("0", "f
 GRID_EXPECTED_SERVICE = _import_local_config("GRID_EXPECTED_SERVICE", "")
 GRID_EXPECTED_PHASES = _import_local_config("GRID_EXPECTED_PHASES", 0)
 
+# Optional aggregate signed grid measurement from a configured AC submeter.
+# The selected service remains observable when control fallback is disabled.
+# SetupHelper's persistent option takes precedence over local_config.py.
+USE_GRID_SUBMETER_AS_BACKUP = _setup_boolean(
+    "use_grid_submeter_as_backup", _import_local_config("USE_GRID_SUBMETER_AS_BACKUP", False)
+)
+GRID_BACKUP_SERVICE = _import_local_config("GRID_BACKUP_SERVICE", "")
+GRID_BACKUP_MAX_AGE_SECONDS = _import_local_config("GRID_BACKUP_MAX_AGE_SECONDS", 30.0)
+GRID_BACKUP_RECOVERY_SECONDS = _import_local_config("GRID_BACKUP_RECOVERY_SECONDS", 5.0)
+# A cloud-fed aggregate may stay visible for GRID_BACKUP_MAX_AGE_SECONDS but
+# may only drive the fast loop while its measurement is essentially current.
+# The budget must outlast its publish period plus timestamp granularity, or it
+# expires before the next sample. The Emporia bridge publishes every ~2-3 s
+# with whole-second /LastUpdate timestamps, so 3 s flipped `controllable` off
+# for most of every gap; 8 s covers a missed sample without reaching display
+# tolerances.
+GRID_BACKUP_CONTROL_MAX_AGE_SECONDS = _import_local_config(
+    "GRID_BACKUP_CONTROL_MAX_AGE_SECONDS", 8.0
+)
+# The fallback measurement fed to the control loop moves at most this many
+# watts per second; the slow source nudges the loop instead of steering it.
+GRID_BACKUP_MAX_STEP = _import_local_config("GRID_BACKUP_MAX_STEP", 100)
+
 # Optional meter-loss policy. Hold the last accepted command for this many
-# seconds, then latch 0 W until valid grid telemetry recovers. None retains
-# the legacy watchdog timing; zero skips the hold. No stale sample is reused.
+# seconds, then maintain -10 W until valid grid telemetry recovers. Refreshes
+# keep ESS active during a meter outage. None retains the legacy watchdog
+# timing; zero skips the hold. No stale sample is reused.
 GRID_LOSS_HOLD_SECONDS = _import_local_config("GRID_LOSS_HOLD_SECONDS", None)
 
 # Grid zero targeting - Stability tuning for VM-3P75CT or similar fast CT meters
@@ -322,6 +392,11 @@ D_GAIN = 0.3  # Fraction of derivative to apply as brake (0.0–1.0)
 CREEP_RATE = float(_import_local_config("CREEP_RATE", 0.5))  # Watts accumulated per cycle
 CREEP_MAX = float(_import_local_config("CREEP_MAX", 100.0))  # Maximum creep correction (Watts)
 
+# Opt-in fine correction from the independently timestamped aggregate submeter.
+# Requires a pinned GRID_BACKUP_SERVICE and CREEP_RATE=0; operating modes,
+# primary-source loss and unsettled load changes inhibit it automatically.
+SUBMETER_TRIM_ENABLED = _import_local_config("SUBMETER_TRIM_ENABLED", False)
+
 # Solar output offset - reduce output by this amount to avoid grid export
 # Used in only_charging, do_not_supply_charger, and other solar-limited modes
 SOLAR_OUTPUT_OFFSET = 60  # Watts
@@ -340,8 +415,10 @@ INVERTER_EFFICIENCY = 0.94  # 94% efficiency (adjust based on your system)
 
 HA_TIMEOUT = 2.0  # seconds
 
-# Timezone for console output
-TIMEZONE = "America/Los_Angeles"
+# Display-only console timezone (IANA name). TOU policy always uses the GX
+# /Settings/System/TimeZone setting; an invalid or unavailable display zone
+# falls back to an explicitly labelled UTC timestamp.
+TIMEZONE = _import_local_config("TIMEZONE", "America/Los_Angeles")
 
 # =============================================================================
 # DVCC (Dynamic Voltage & Current Control) - Battery Protection
@@ -397,7 +474,6 @@ DVCC_DCL_CHANGE_RATE = 15.0  # Max DCL change per second (A/s)
 
 # DVCC Cell Max Voltage (for CVL calculation)
 DVCC_CELL_MAX_VOLTAGE = 3.65  # V - Max cell voltage for CVL
-DVCC_CELLS_PER_BMS = 4  # Cells per BMS module
 
 # =============================================================================
 # INVERTER STATES (VE.Bus)
@@ -425,17 +501,19 @@ INVERTER_STATES = {
 
 
 class Colors:
-    """ANSI color codes for terminal output"""
+    """ANSI terminal styles; a nonempty NO_COLOR requests plain text."""
 
-    RED = "\033[31m"
-    GREEN = "\033[32m"
-    YELLOW = "\033[33m"
-    BLUE = "\033[34m"
-    MAGENTA = "\033[35m"
-    CYAN = "\033[36m"
-    WHITE = "\033[37m"
-    RESET = "\033[0m"
-    BOLD = "\033[1m"
+    _enabled = not os.environ.get("NO_COLOR")
+
+    RED = "\033[31m" if _enabled else ""
+    GREEN = "\033[32m" if _enabled else ""
+    YELLOW = "\033[33m" if _enabled else ""
+    BLUE = "\033[34m" if _enabled else ""
+    MAGENTA = "\033[35m" if _enabled else ""
+    CYAN = "\033[36m" if _enabled else ""
+    WHITE = "\033[37m" if _enabled else ""
+    RESET = "\033[0m" if _enabled else ""
+    BOLD = "\033[1m" if _enabled else ""
 
 
 # =============================================================================
@@ -485,6 +563,51 @@ def _check_range(name: str, value, lo, hi) -> str | None:
     return None
 
 
+def _validate_grid_timing(checks):
+    for name, value, low, high in (
+        ("GRID_BACKUP_MAX_AGE_SECONDS", GRID_BACKUP_MAX_AGE_SECONDS, 10, 300),
+        ("GRID_BACKUP_RECOVERY_SECONDS", GRID_BACKUP_RECOVERY_SECONDS, 0, 60),
+        (
+            "GRID_BACKUP_CONTROL_MAX_AGE_SECONDS",
+            GRID_BACKUP_CONTROL_MAX_AGE_SECONDS,
+            1,
+            30,
+        ),
+    ):
+        if type(value) not in (int, float) or not low <= value <= high:
+            checks.append(f"{name} must be a finite number from {low} to {high}")
+    if (
+        type(GRID_BACKUP_CONTROL_MAX_AGE_SECONDS) in (int, float)
+        and type(GRID_BACKUP_MAX_AGE_SECONDS) in (int, float)
+        and GRID_BACKUP_CONTROL_MAX_AGE_SECONDS > GRID_BACKUP_MAX_AGE_SECONDS
+    ):
+        checks.append(
+            "GRID_BACKUP_CONTROL_MAX_AGE_SECONDS must not exceed GRID_BACKUP_MAX_AGE_SECONDS"
+        )
+    if type(GRID_BACKUP_MAX_STEP) is not int or not 10 <= GRID_BACKUP_MAX_STEP <= 1000:
+        checks.append("GRID_BACKUP_MAX_STEP must be an integer from 10 to 1000")
+    if GRID_LOSS_HOLD_SECONDS is not None and (
+        type(GRID_LOSS_HOLD_SECONDS) not in (int, float) or not 0 <= GRID_LOSS_HOLD_SECONDS <= 30
+    ):
+        checks.append("GRID_LOSS_HOLD_SECONDS must be None or a finite number from 0 to 30")
+
+
+def _validate_grid_config(checks):
+    if not isinstance(GRID_EXPECTED_SERVICE, str) or (
+        GRID_EXPECTED_SERVICE and not GRID_EXPECTED_SERVICE.startswith("com.victronenergy.")
+    ):
+        checks.append("GRID_EXPECTED_SERVICE must be empty or a Victron D-Bus service name")
+    if type(GRID_EXPECTED_PHASES) is not int or GRID_EXPECTED_PHASES not in (0, 1, 2):
+        checks.append("GRID_EXPECTED_PHASES must be 0 (learn), 1 or 2")
+    if type(USE_GRID_SUBMETER_AS_BACKUP) is not bool:
+        checks.append("USE_GRID_SUBMETER_AS_BACKUP must be True or False")
+    if not isinstance(GRID_BACKUP_SERVICE, str) or (
+        GRID_BACKUP_SERVICE and not GRID_BACKUP_SERVICE.startswith("com.victronenergy.acload.")
+    ):
+        checks.append("GRID_BACKUP_SERVICE must be empty or an AC load D-Bus service name")
+    _validate_grid_timing(checks)
+
+
 def _validate_config():
     """Validate critical config values at import time."""
     checks = [
@@ -494,6 +617,7 @@ def _validate_config():
         _check_type("HA_SENSORS", HA_SENSORS, dict),
         _check_type("VUE_SENSORS", VUE_SENSORS, dict),
         _check_type("HA_DUMP_LOADS", HA_DUMP_LOADS, (list, tuple)),
+        _check_type("TIMEZONE", TIMEZONE, str),
         _check_type("LOOP_INTERVAL", LOOP_INTERVAL, (int, float)),
         _check_type("POWER_LIMIT_MAX", POWER_LIMIT_MAX, (int, float)),
         _check_type("POWER_LIMIT_MIN", POWER_LIMIT_MIN, (int, float)),
@@ -501,10 +625,16 @@ def _validate_config():
         _check_type("EMA_ALPHA", EMA_ALPHA, (int, float)),
         _check_type("CREEP_RATE", CREEP_RATE, (int, float)),
         _check_type("CREEP_MAX", CREEP_MAX, (int, float)),
+        _check_type("SUBMETER_TRIM_ENABLED", SUBMETER_TRIM_ENABLED, bool),
         _check_range("DAMPING_FACTOR", DAMPING_FACTOR, 0.0, 1.0),
         _check_range("EMA_ALPHA", EMA_ALPHA, 0.0, 1.0),
         _check_range("CREEP_RATE", CREEP_RATE, 0.0, 100.0),
         _check_range("CREEP_MAX", CREEP_MAX, 0.0, 100.0),
+        # The GX settings contract allows -1 (disabled) or an hour of the day;
+        # an out-of-range bootstrap value would otherwise fail AddSetting and
+        # silently block forced charging instead of rejecting the config.
+        _check_range("TOU_EXPENSIVE_START_HOUR", TOU_EXPENSIVE_START_HOUR, -1, 24),
+        _check_range("TOU_EXPENSIVE_END_HOUR", TOU_EXPENSIVE_END_HOUR, -1, 24),
         _check_type("GRID_SMOOTHING_HOME_WEIGHT", GRID_SMOOTHING_HOME_WEIGHT, (int, float)),
         _check_range("GRID_SMOOTHING_HOME_WEIGHT", GRID_SMOOTHING_HOME_WEIGHT, 0.0, 1.0),
         _check_type("GRID_SMOOTHING_DERIVED_ALPHA", GRID_SMOOTHING_DERIVED_ALPHA, (int, float)),
@@ -524,16 +654,7 @@ def _validate_config():
     if GRID_FILTER_TAU < 0:
         checks.append(f"GRID_FILTER_TAU must be >= 0, got {GRID_FILTER_TAU!r}")
 
-    if not isinstance(GRID_EXPECTED_SERVICE, str) or (
-        GRID_EXPECTED_SERVICE and not GRID_EXPECTED_SERVICE.startswith("com.victronenergy.")
-    ):
-        checks.append("GRID_EXPECTED_SERVICE must be empty or a Victron D-Bus service name")
-    if type(GRID_EXPECTED_PHASES) is not int or GRID_EXPECTED_PHASES not in (0, 1, 2):
-        checks.append("GRID_EXPECTED_PHASES must be 0 (learn), 1 or 2")
-    if GRID_LOSS_HOLD_SECONDS is not None and (
-        type(GRID_LOSS_HOLD_SECONDS) not in (int, float) or not 0 <= GRID_LOSS_HOLD_SECONDS <= 30
-    ):
-        checks.append("GRID_LOSS_HOLD_SECONDS must be None or a finite number from 0 to 30")
+    _validate_grid_config(checks)
     if WATCHDOG_TIMEOUT_SECONDS <= 0:
         checks.append(
             f"WATCHDOG_TIMEOUT_SECONDS must be positive, got {WATCHDOG_TIMEOUT_SECONDS!r}"
@@ -558,10 +679,15 @@ _validate_config()
 
 
 # =============================================================================
-# UI CONFIGURATION (moved from ui_config.py)
+# DASHBOARD PRESENTATION
 # =============================================================================
 
+ELECTRICITY_TARIFF = load_tariff(_import_local_config("ELECTRICITY_TARIFF_FILE", DEFAULT_FILE))
+
 UI_CONFIG: dict = {
+    "electricity_tariff": ELECTRICITY_TARIFF,
+    # Daemon controls are advertised even when Home Assistant is disabled.
+    "header_toggles": get_control_toggle_config(),
     "batteries": [
         {
             "id": "chain1",

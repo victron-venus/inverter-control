@@ -10,8 +10,14 @@ local_config.py is NOT tracked by git.
 # HOME ASSISTANT CONNECTION
 # =============================================================================
 
-HA_URL = "http://YOUR_HA_IP:8123"  # nosec B310 — local HA instance
-HA_TOKEN = "your_long_lived_access_token_here"
+# Use a CA-validated HTTPS endpoint for remote HA. Keep certificate verification enabled.
+# Plain HTTP is suitable only for a trusted loopback endpoint (for example an SSH tunnel).
+HA_URL = "https://YOUR_HA_HOST:8123"
+# Recommended: an absolute path to a separate owner-only token file, loaded at startup.
+# Provision the file first, then uncomment this setting. See docs/credentials.md.
+# HA_TOKEN_FILE = "/data/setupOptions/inverter-control/credentials/ha.token"
+# Legacy inline tokens remain supported. Empty means HA is disabled until configured.
+HA_TOKEN = ""  # nosec B105 - empty opt-in configuration, not a credential
 
 # =============================================================================
 # VICTRON
@@ -20,15 +26,33 @@ HA_TOKEN = "your_long_lived_access_token_here"
 # PORTAL_ID (VRM Portal ID) is auto-detected at runtime from /sbin/get-unique-id
 # (fallback: eth0 MAC address). No need to configure it here.
 
+# Automatic grid setpoint limits, in watts. Negative = export/discharge;
+# positive = import/charge. Choose limits appropriate for this installation.
+# Use ordered integers within the supported -3000..3000 W range.
+# A saved /data/setupOptions/inverter-control/power-limits.json takes precedence;
+# installation options and later dashboard limit changes can save that file.
+POWER_LIMIT_MIN = -2300
+POWER_LIMIT_MAX = 2250
+
+# =============================================================================
+# CONSOLE DISPLAY TIMEZONE
+# =============================================================================
+# Display only. The TOU expensive-hours policy always follows the GX
+# /Settings/System/TimeZone setting, independent of this value. Use an IANA name
+# available to the runtime; an invalid or unavailable zone prints UTC timestamps
+# with an explicit label instead of failing control.
+TIMEZONE = "America/Los_Angeles"
+
 # =============================================================================
 # TIME-OF-USE EXPENSIVE GRID WINDOW (local hours)
 # =============================================================================
-# Solar-forecast pre-charge is suppressed while the wall-clock hour (from the
-# GX /Settings/System/TimeZone setting) is inside [START, END).
-# Set both to -1 to disable. Windows may wrap midnight (e.g. 22 -> 6).
+# Solar-forecast pre-charge and the charge_battery switch are suppressed while
+# the wall-clock hour (from GX /Settings/System/TimeZone) is inside [START, END).
+# Valid values are -1 (disabled) or 0-24. Set both to -1 to disable.
+# Windows may wrap midnight (e.g. 22 -> 6).
 # NOTE: on Cerbo the GUI-editable Settings entries under /Settings/InverterControl
 # (created automatically at startup) take precedence over these values; these
-# serve as bootstrap defaults and for non-Cerbo environments.
+# serve as bootstrap defaults. Unreadable GUI settings block forced charging.
 
 TOU_EXPENSIVE_START_HOUR = 15  # 3 PM
 TOU_EXPENSIVE_END_HOUR = 24  # midnight
@@ -94,9 +118,30 @@ EVCHARGER_INSTANCE = 40
 GRID_EXPECTED_SERVICE = ""
 GRID_EXPECTED_PHASES = 0
 
-# Optional delay after grid invalidation before commanding 0 W. During this
+# Optional slow fine correction while normal primary-grid control holds.
+# See docs/submeter-trim.md. Requires CREEP_RATE=0 and GRID_BACKUP_SERVICE.
+SUBMETER_TRIM_ENABLED = False
+
+# Optional signed aggregate grid submeter published as an AC load.
+# Enable use during primary meter loss, and explicitly select a whole-grid
+# measurement service. A selected service is shown in the desktop even when
+# fallback is disabled. This must measure net grid import/export, not a branch.
+# SetupHelper option /data/setupOptions/inverter-control/use_grid_submeter_as_backup
+# (true/false) takes precedence over this flag when present.
+USE_GRID_SUBMETER_AS_BACKUP = False
+GRID_BACKUP_SERVICE = ""
+GRID_BACKUP_MAX_AGE_SECONDS = 30.0
+GRID_BACKUP_RECOVERY_SECONDS = 5.0
+
+# Optional delay after grid invalidation before commanding -10 W. During this
 # delay the last accepted command remains unchanged; stale readings are not
-# used for control. None keeps legacy watchdog timing, 0 means immediate zero.
+# used for control. The fallback is refreshed every 2 seconds to keep ESS
+# active and allow solar charging. None keeps legacy watchdog timing;
+# 0 means immediate fallback. -10 W is export at the inverter's AC input.
 # For a pinned external meter, a short hold can bridge transient outages:
 # GRID_LOSS_HOLD_SECONDS = 3.0
 GRID_LOSS_HOLD_SECONDS = None
+
+# Optional dashboard energy tariff. SetupHelper's persistent electricity-tariff.json
+# takes precedence. Use the manual wizard: python3 inverter_control/tariff.py --help
+# ELECTRICITY_TARIFF_FILE = "/data/inverter-control/electricity-tariff.json"

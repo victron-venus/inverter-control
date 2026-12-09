@@ -21,6 +21,36 @@ from inverter_control.logic import SystemState
 _MOD = "inverter_control.controller"
 
 
+def test_mqtt_startup_stores_retained_forecast_without_actuation():
+    """Exercise production wiring, including a retained delivery during connect."""
+    import json
+
+    from inverter_control.mqtt_bridge import MQTTBridge
+
+    controller, victron, _, _ = _make_controller()
+    bridge = MQTTBridge()
+    payload = {"date": "2026-09-27", "today_kwh": 0.94, "tomorrow_kwh": 24.12}
+    message = MagicMock(
+        topic=f"{bridge.forecast_prefix}/forecast_json",
+        payload=json.dumps(payload).encode(),
+        retain=True,
+    )
+    flags = dict(controller._control_flags)
+    with (
+        patch("main.MQTT_AVAILABLE", True),
+        patch("inverter_control.config.MQTT_BROKER", "test-broker"),
+        patch("main.get_mqtt_bridge", return_value=bridge),
+        patch.object(
+            bridge, "connect", side_effect=lambda: bridge._on_message(None, None, message)
+        ),
+    ):
+        main._setup_mqtt_bridge(controller)
+    assert controller._solar_forecast == payload
+    assert controller._control_flags == flags
+    assert not controller._pre_charge_requested
+    victron.set_grid_setpoint.assert_not_called()
+
+
 def _make_controller(**overrides):
     """Build an InverterController with all subsystems mocked."""
     with (
@@ -29,7 +59,8 @@ def _make_controller(**overrides):
         patch(f"{_MOD}.ConsoleUI") as mock_console_cls,
         patch(f"{_MOD}.SetpointCalculator") as mock_calc_cls,
         patch(f"{_MOD}.EvChargerReader") as mock_evcharger_cls,
-        patch("inverter_control.config.get_ui_config", return_value={}),
+        patch(f"{_MOD}.get_webhook_server"),
+        patch("inverter_control.config.get_ui_config", return_value=overrides.get("ui_config", {})),
         patch(f"{_MOD}.DRY_RUN", False),
         patch(f"{_MOD}.LOOP_INTERVAL", 0.33),
         patch(f"{_MOD}.POWER_LIMIT_MIN", -2300),
@@ -59,6 +90,7 @@ def _make_controller(**overrides):
         mock_evcharger_cls.return_value = mock_evcharger
 
         mock_victron.get_cell_counts.return_value = {}
+        mock_victron.get_grid_daily_energy.return_value = None
         mock_victron.get_grid_status.return_value = {"_grid_valid": True}
         mock_calc.power_limit_min = -2300
         mock_calc.power_limit_max = 2250
@@ -70,8 +102,78 @@ def _make_controller(**overrides):
         controller.ha = mock_ha
         controller.console = mock_console
         controller.calculator = mock_calc
+        # Composition tests supply a synchronous fixture snapshot; production uses the worker.
+        controller.telemetry.read = controller._read_display_telemetry
         controller.evcharger = mock_evcharger
         return controller, mock_victron, mock_ha, mock_calc
+
+
+@pytest.mark.parametrize("read_ms", [1.0, 400.0])
+def test_stage_diagnostics_do_not_charge_the_next_stage(read_ms):
+    controller, victron, _, _ = _make_controller()
+    now = 1000.0
+
+    def advance(milliseconds):
+        nonlocal now
+        now += milliseconds / 1000.0
+
+    def read_system():
+        advance(read_ms)
+        return {"_grid_valid": True, "gt": 0}
+
+    def calculate(_data):
+        advance(3.0)
+        return -100, ""
+
+    record_stage = controller.metrics.record_stage
+
+    def record_with_overhead(name, elapsed_ms):
+        record_stage(name, elapsed_ms)
+        advance(10.0)
+
+    victron.get_system_data.side_effect = read_system
+    controller._last_update_state_time = 0
+    with (
+        patch(f"{_MOD}.time.perf_counter", side_effect=lambda: now),
+        patch(f"{_MOD}.time.monotonic", side_effect=lambda: now),
+        patch.object(controller, "_grid_ready_for_control", return_value=True),
+        patch.object(controller, "_update_dvcc_limits", side_effect=lambda: advance(2.0)),
+        patch.object(controller, "calculate_setpoint", side_effect=calculate),
+        patch.object(controller, "handle_minimize_charging"),
+        patch.object(controller, "update_state"),
+        patch.object(controller, "get_control_flag", return_value=False),
+        patch.object(controller.metrics, "record_stage", side_effect=record_with_overhead),
+        patch.object(
+            controller._watchdog,
+            "_record_diagnostic",
+            side_effect=lambda *_args, **_kw: advance(50.0),
+        ) as diagnostic,
+        patch(f"{_MOD}.logger.warning") as warning,
+        patch(f"{_MOD}.broadcast_line"),
+    ):
+        assert controller.run_cycle() is True
+
+    snapshot = controller.metrics.snapshot()
+    stages = snapshot["stage_ms"]
+    assert stages["get_system_data"]["max"] == read_ms
+    assert stages["dvcc"]["max"] == 2.0
+    assert stages["calculate_setpoint"]["max"] == 3.0
+    assert all(
+        stages[name]["max"] == 0.0
+        for name in (
+            "minimize_charging",
+            "setpoint_write",
+            "console_render",
+            "update_state",
+        )
+    )
+    # Diagnostics still consume cycle time and count toward its deadline.
+    warning_count = 1 if read_ms == 400.0 else 0
+    warning.assert_not_called()
+    assert diagnostic.call_count == warning_count
+    assert snapshot["cycle_ms"]["max"] == read_ms + 5.0 + 70.0 + 50.0 * warning_count
+    assert snapshot["cycle_ms"]["missed_deadlines"] == warning_count
+    victron.set_grid_setpoint.assert_called_once_with(-100)
 
 
 class TestInverterControllerInit(unittest.TestCase):
@@ -351,7 +453,7 @@ class TestGetStateForMqtt(unittest.TestCase):
             controller._cached_mppt_data = {"mppt0": {"w": 500.0, "a": 10.0}}
             controller._cached_pv_powers = [300.0]
             controller.filtered_gt = 25.0
-            controller._internal_booleans = {"no_feed": True}
+            controller._control_flags = {"no_feed": True}
 
             sys_data = {
                 "_grid_valid": True,
@@ -403,6 +505,11 @@ class TestGetStateForMqtt(unittest.TestCase):
             assert out["dry_run"] == controller.dry_run
             assert "daily_stats" in out
             assert "ui_config" in out
+            # The legacy in-process snapshot also sees commands between sweeps.
+            controller.set_control_flag("no_feed", False)
+            assert controller.get_state()["booleans"]["no_feed"] is False
+            # An already-built MQTT payload remains a stable snapshot.
+            assert out["booleans"]["no_feed"] is True
             assert "version" in out
             assert "uptime" in out
             assert out["ha_connected"] is True
@@ -558,7 +665,11 @@ class TestGetDailyStats(unittest.TestCase):
         mock_victron.get_mppt_yesterday_yields.return_value = []
         mock_victron.get_pv_inverter_yesterday_yields.return_value = []
 
+        grid_energy = {"status": "partial", "import_kwh": 1.2, "export_kwh": 0.01}
+        mock_victron.get_grid_daily_energy.return_value = grid_energy
         stats = controller._get_daily_stats()
+        assert stats["grid_energy"] == grid_energy
+        mock_victron.persist_grid_energy.assert_not_called()
 
         assert "produced_today" in stats
         assert "battery_in" in stats
@@ -568,6 +679,7 @@ class TestGetDailyStats(unittest.TestCase):
         assert "mppt_daily" in stats
         assert "pv_inverter_daily" in stats
         assert "pv_total_daily" in stats
+        assert stats["grid_kwh"] is None
         assert stats["produced_today"] == 12.0  # sum([5,3,2]) + sum([1.5,0.5])
         assert stats["battery_in"] == 10.5
         assert stats["battery_out"] == 8.2
@@ -658,8 +770,8 @@ class TestGetWaterState(unittest.TestCase):
             assert state == {"water_level": None, "water_valve": None, "pump_switch": None}
 
 
-class TestGetHaState(unittest.TestCase):
-    """Test InverterController._get_ha_state()"""
+class TestGetHaStatus(unittest.TestCase):
+    """HA connection status must not own the inverter control flags."""
 
     def test_returns_ha_data_when_enabled(self):
         with patch(f"{_MOD}.ENABLE_HA", True):
@@ -667,43 +779,16 @@ class TestGetHaState(unittest.TestCase):
             mock_ha.connected = True
             mock_ha.uptime = 3600
 
-            # Set the internal booleans
-            controller.set_boolean("only_charging", True)
+            controller.set_control_flag("only_charging", True)
+            state = controller._get_ha_status()
 
-            state = controller._get_ha_state()
-
-        assert state["booleans"] == {
-            "only_charging": True,
-            "no_feed": False,
-            "house_support": False,
-            "charge_battery": False,
-            "do_not_supply_charger": False,
-            "set_limit_to_ev_charger": False,
-            "minimize_charging": False,
-        }
-        # laundry_outlet, home_recliner, home_garage removed — HA no longer
-        # polled for these; relay/switch control lives in the controller.
-        assert "laundry_outlet" not in state
-        assert "home_recliner" not in state
-        assert "home_garage" not in state
-        assert state["ha_connected"] is True
-        assert state["ha_uptime"] == 3600
+        assert state == {"ha_connected": True, "ha_uptime": 3600}
+        assert controller.get_state_for_mqtt()["booleans"]["only_charging"] is True
 
     def test_returns_zeros_when_disabled(self):
         with patch(f"{_MOD}.ENABLE_HA", False):
             controller, _, _, _ = _make_controller()
-            state = controller._get_ha_state()
-            assert state["booleans"] == {
-                "only_charging": False,
-                "no_feed": False,
-                "house_support": False,
-                "charge_battery": False,
-                "do_not_supply_charger": False,
-                "set_limit_to_ev_charger": False,
-                "minimize_charging": False,
-            }
-            assert state["ha_connected"] is False
-            assert state["ha_uptime"] == 0
+            assert controller._get_ha_status() == {"ha_connected": False, "ha_uptime": 0}
 
 
 class TestSetLoopInterval(unittest.TestCase):
@@ -732,6 +817,136 @@ class TestSetPowerLimits(unittest.TestCase):
         result = controller.set_power_limits(-5000, 5000)
         assert result["min"] == -3000
         assert result["max"] == 3000
+
+    def test_clamps_both_endpoints_for_ranges_outside_absolute_limits(self):
+        controller, _, _, _ = _make_controller()
+        for limits, expected in (
+            ((4000, 5000), {"min": 3000, "max": 3000}),
+            ((-5000, -4000), {"min": -3000, "max": -3000}),
+        ):
+            assert controller.set_power_limits(*limits) == expected
+
+    def test_invalid_limits_preserve_active_range_and_calculator(self):
+        controller, _, _, calculator = _make_controller()
+        generation = controller._trim_mode_generation
+        for limits in ((1000, -1000), (True, 1000), (-1000, 1.5), ("0", 1000)):
+            with pytest.raises(ValueError):
+                controller.set_power_limits(*limits)
+            assert (controller.power_limit_min, controller.power_limit_max) == (-2300, 2250)
+            assert (calculator.power_limit_min, calculator.power_limit_max) == (-2300, 2250)
+            assert controller._trim_mode_generation == generation
+
+    def test_response_retains_its_applied_limits_during_concurrent_update(self):
+        import threading
+        from concurrent.futures import ThreadPoolExecutor
+
+        controller, victron, _, calculator = _make_controller()
+        generation = controller._trim_mode_generation
+        first_logging = threading.Event()
+        second_applied = threading.Event()
+        messages = []
+
+        def log_after_unlock(message):
+            messages.append(message)
+            if message == "Power limits changed to [-1000, 1000]":
+                first_logging.set()
+                assert second_applied.wait(5)
+
+        with patch(f"{_MOD}.logger.info", side_effect=log_after_unlock):
+            with ThreadPoolExecutor(max_workers=1) as executor:
+                first = executor.submit(controller.set_power_limits, -1000, 1000)
+                try:
+                    assert first_logging.wait(5)
+                    second = controller.set_power_limits(-2000, 2000)
+                finally:
+                    second_applied.set()
+                assert first.result(timeout=5) == {"min": -1000, "max": 1000}
+
+        assert second == {"min": -2000, "max": 2000}
+        assert messages == [
+            "Power limits changed to [-1000, 1000]",
+            "Power limits changed to [-2000, 2000]",
+        ]
+        assert (controller.power_limit_min, controller.power_limit_max) == (-2000, 2000)
+        assert (calculator.power_limit_min, calculator.power_limit_max) == (-2000, 2000)
+        assert controller._trim_mode_generation == generation + 2
+        victron.set_grid_setpoint.assert_not_called()
+
+
+@pytest.mark.parametrize("previous,expected", [(5000, 2250), (-5000, -2300)])
+def test_stop_override_resumes_with_a_bounded_automatic_write(previous, expected):
+    from inverter_control.logic import SetpointCalculator
+
+    controller, victron, ha, _ = _make_controller()
+    controller.calculator = SetpointCalculator({})
+    controller.grid_filter = None
+    controller.derived_grid_filter = None
+    system = dict.fromkeys(("g1", "g2", "gt", "t1", "t2", "tt", "bv", "bc", "bp"), 0)
+    system["_grid_valid"] = True
+    victron.get_system_data.return_value = system
+    victron.get_grid_status.return_value = system
+    victron.get_mppt_data.return_value = {}
+    victron.get_pv_power.return_value = []
+    victron.get_inverter_power.return_value = 0
+    victron.set_grid_setpoint.return_value = True
+    ha.get_vue_sensor.return_value = 0
+    controller.set_setpoint_override(previous)
+    controller.set_setpoint_override(None)
+    victron.set_grid_setpoint.reset_mock()
+    with patch.object(controller, "update_state"), patch(f"{_MOD}.broadcast_line"):
+        assert controller.run_cycle()
+    victron.set_grid_setpoint.assert_called_once_with(expected)
+    assert controller.previous_setpoint == expected
+
+
+def test_limit_edit_before_write_constrains_a_calculated_command():
+    controller, victron, _, calculator = _make_controller()
+    system = dict.fromkeys(("g1", "g2", "gt", "t1", "t2", "tt"), 0)
+    system["_grid_valid"] = True
+    victron.get_system_data.return_value = system
+    victron.get_mppt_data.return_value = {}
+    victron.get_pv_power.return_value = []
+    calculator.calculate.return_value = MagicMock(setpoint=2000, flags="", filtered_gt=0)
+    victron.set_grid_setpoint.return_value = True
+
+    def edit_limits_before_write():
+        controller.set_power_limits(-1000, 1000)
+        return system
+
+    victron.get_grid_status.side_effect = edit_limits_before_write
+    with patch.object(controller, "update_state"), patch(f"{_MOD}.broadcast_line"):
+        assert controller.run_cycle()
+    victron.set_grid_setpoint.assert_called_once_with(1000)
+    assert controller.previous_setpoint == 1000
+
+
+@pytest.mark.parametrize(
+    "payload,expected",
+    [
+        ({"min": True, "max": 1000}, (-2300, 2250)),
+        ({"min": -1000, "max": 1.5}, (-2300, 2250)),
+        ({"min": 1000, "max": -1000}, (-2300, 2250)),
+        ({"min": -1000, "max": float("inf")}, (-2300, 2250)),
+        ({"min": "-1000", "max": "1000"}, (-1000, 1000)),
+        ({"min": -1000.0, "max": 1000.0}, (-1000, 1000)),
+    ],
+)
+def test_mqtt_limits_preserve_integer_client_compatibility(
+    payload, expected, monkeypatch, tmp_path
+):
+    monkeypatch.setattr("inverter_control.power_limits.SETUP_FILE", tmp_path / "limits.json")
+    controller, victron, _, _ = _make_controller()
+    bridge = MagicMock()
+    with (
+        patch("main.MQTT_AVAILABLE", True),
+        patch("inverter_control.config.MQTT_BROKER", "test-broker"),
+        patch("main.get_mqtt_bridge", return_value=bridge),
+    ):
+        main._setup_mqtt_bridge(controller)
+    callbacks = dict(call.args for call in bridge.register_callback.call_args_list)
+    callbacks["limits"](payload)
+    assert (controller.power_limit_min, controller.power_limit_max) == expected
+    victron.set_grid_setpoint.assert_not_called()
 
 
 class TestToggleDryRun(unittest.TestCase):
@@ -796,7 +1011,7 @@ def test_cycle_keeps_tcp_console_without_screen_title_escapes(monkeypatch, inter
     controller.calculate_setpoint = MagicMock(return_value=(-63, ""))
     controller.handle_minimize_charging = MagicMock()
     controller.update_state = MagicMock()
-    controller.get_boolean = MagicMock(return_value=False)
+    controller.get_control_flag = MagicMock(return_value=False)
     line = "\033[32mgrid 63W\033[0m"
     controller.console.format_line.return_value = line
     client = MagicMock()
@@ -816,3 +1031,142 @@ def test_cycle_keeps_tcp_console_without_screen_title_escapes(monkeypatch, inter
     assert console_server._next_line_done() is False
     client.sendall.assert_called_once_with((line + "\n").encode())
     assert console_server._sender_queue.empty()
+
+
+def test_blocked_ev_and_water_refresh_do_not_delay_control_or_console():
+    """Exercise the real calculator boundary and console while both devices wait."""
+    import threading
+
+    from inverter_control.background_reader import BackgroundReader
+    from inverter_control.console_ui import ConsoleUI
+
+    entered = [threading.Event(), threading.Event()]
+    release = threading.Event()
+
+    def blocked(index):
+        entered[index].set()
+        assert release.wait(2.0)
+        return {}
+
+    controller, victron, ha, calculator = _make_controller()
+    controller.water = BackgroundReader(
+        lambda: blocked(0),
+        {"water_level": None, "water_valve": None, "pump_switch": None},
+        name="test-water",
+    )
+    controller.evcharger = BackgroundReader(
+        lambda: blocked(1),
+        {"ev_power": None, "car_soc": None, "ev_charging_kw": None},
+        name="test-ev",
+    )
+    controller.console = ConsoleUI(ha, victron, controller.water, controller.evcharger)
+    victron.get_system_data.return_value = {
+        "_grid_valid": True,
+        "gt": 50,
+        "g1": 20,
+        "g2": 30,
+        "tt": 100,
+        "t1": 40,
+        "t2": 60,
+        "bv": 48.0,
+    }
+    victron.get_mppt_data.return_value = {}
+    victron.get_pv_power.return_value = []
+    victron.get_inverter_power.return_value = 0
+    victron.get_inverter_state.return_value = (9, "Inverting")
+    ha.get_vue_sensor.return_value = 0
+    ha.get_sensor.return_value = 0
+    calculator.calculate.return_value = MagicMock(setpoint=-50, flags="", filtered_gt=50.0)
+    controller.update_state = MagicMock()
+    controller.start_auxiliary_readers()
+    try:
+        assert all(event.wait(1.0) for event in entered)
+        assert controller.run_cycle() is True
+        victron.set_grid_setpoint.assert_called_once_with(-50)
+        assert controller.last_console_line is not None
+        assert "--%" in controller.last_console_line
+        assert not release.is_set()
+    finally:
+        release.set()
+        controller.stop_auxiliary_readers()
+
+
+@pytest.mark.parametrize("blocked_stage", ["procfs", "exporter", "write_log"])
+def test_blocked_performance_diagnostics_do_not_delay_state_update(blocked_stage):
+    import threading
+
+    from inverter_control.background_reader import BackgroundReader
+
+    controller, _, _, _ = _make_controller()
+    controller.telemetry.read = BackgroundReader.read.__get__(controller.telemetry)
+    entered, release = threading.Event(), threading.Event()
+
+    def blocked(*_args):
+        entered.set()
+        assert release.wait(2)
+
+    if blocked_stage == "procfs":
+        target = patch.object(controller.metrics, "sample_process", side_effect=blocked)
+    elif blocked_stage == "exporter":
+        target = patch(f"{_MOD}.prom_metrics_publish", side_effect=blocked)
+    else:
+        controller.victron.drain_write_timings.return_value = [{"serial": 7}]
+        target = patch(f"{_MOD}.logger.warning", side_effect=blocked)
+    with target:
+        controller.performance.start()
+        try:
+            assert entered.wait(1)
+            controller.update_state({"bv": 48.0}, -100)
+            assert controller.state["setpoint"] == -100
+            assert "perf" not in controller.state  # No fabricated/stale diagnostics.
+            assert not release.is_set()
+        finally:
+            release.set()
+            controller.performance.stop()
+
+
+def test_toggle_ess_mode_writes_and_returns_observed_mode():
+    controller, victron, _, _ = _make_controller()
+    optimized = {"is_external": False, "mode_name": "Optimized"}
+    external = {"is_external": True, "mode_name": "External control"}
+    victron.get_ess_mode.side_effect = [optimized, external]
+    victron.set_ess_mode.return_value = True
+    generation = controller._trim_mode_generation
+
+    assert controller.toggle_ess_mode() == external
+    victron.set_ess_mode.assert_called_once_with(external=True)
+    assert controller._trim_mode_generation == generation + 1
+
+
+def test_toggle_ess_mode_keeps_current_mode_when_write_fails():
+    controller, victron, _, _ = _make_controller()
+    current = {"is_external": False, "mode_name": "Optimized"}
+    victron.get_ess_mode.return_value = current
+    victron.set_ess_mode.return_value = False
+
+    assert controller.toggle_ess_mode() == current
+    assert victron.set_ess_mode.call_count == 1
+
+
+def test_toggle_ess_mode_dry_run_returns_observed_mode_without_writing():
+    controller, victron, _, _ = _make_controller(dry_run=True)
+    current = {"is_external": False, "mode_name": "Optimized"}
+    victron.get_ess_mode.return_value = current
+    generation = controller._trim_mode_generation
+
+    assert controller.toggle_ess_mode() == current
+    victron.set_ess_mode.assert_not_called()
+    assert controller._trim_mode_generation == generation
+
+
+def test_run_cycle_records_error_without_stopping_the_loop():
+    controller, victron, _, _ = _make_controller()
+    victron.get_system_data.side_effect = RuntimeError("synthetic read failure")
+    controller.metrics.record_cycle = MagicMock()
+
+    with patch(f"{_MOD}.log_exception") as log_exception:
+        assert controller.run_cycle() is True
+
+    log_exception.assert_called_once()
+    controller.metrics.record_cycle.assert_called_once()
+    assert controller.submeter_trim.status()["reason"] == "cycle_error"

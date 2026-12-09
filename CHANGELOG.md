@@ -5,6 +5,280 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.23.11] - Candidate series
+
+### Fixed
+
+- Keep the deployment hold active until the controller completes a control cycle. The external watchdog still receives its separate startup heartbeat during warm-up.
+- Reject legacy MQTT ESS toggles in dry-run mode, consistent with the explicit ESS selector. Successful legacy toggles invalidate pending submeter trim calculations.
+- Stop refreshing a forced-charge command when the operator disables it, even while the backup meter is repeating the last sample. A held command also stays suppressed throughout an expensive interval until a fresh calculation can run.
+- Skip redundant flash writes when saving an unchanged, already private power-limit pair.
+- Read optional battery freshness metadata in one D-Bus snapshot. Virtual batteries without timing paths no longer trigger repeated reads of those missing paths, and sources with known timing metadata still require fresh samples.
+
+### Upgrade
+
+Retain the existing local configuration, runtime selector, limits and operating modes. Check `svstat` before upgrading. If daemontools reports `supervise not running` for a controller that is still publishing fresh telemetry, restore service supervision in a controlled maintenance window before installing.
+
+### Security
+
+The legacy ESS command now respects dry-run. The release does not change MQTT authentication or permissions.
+
+## [1.23.10] - Candidate series, updated 2026-10-30
+
+### Added
+
+- Make the default automatic setpoint limits (−2300/+2250 W) explicit in the example configuration and configurable through local settings, interactive SetupHelper, or unattended installation options. Validate the effective pair before service interruption and preserve explicit choices through upgrades. Desktop/MQTT limit changes are saved across restarts; a persistence failure retains the previous running limits.
+- Allow the display-only console timezone to be overridden with `TIMEZONE` in `local_config.py`. The TOU expensive-hours policy still follows the GX `/Settings/System/TimeZone` setting; an invalid or unavailable display zone prints labelled UTC timestamps.
+
+### Fixed
+
+- Back off repeated reads of unavailable Emporia auxiliary channels independently: retry after 5, 10, 20, 40 and then at most once per 60 seconds. Available channels keep their normal cadence, a successful read restores it, and the independent grid-backup sampler keeps its existing freshness checks and polling interval.
+- Require `certifi>=2026.10.19` in both runtime installation manifests and reject an older or unreadable certifi in the installer preflight before services stop, so an update cannot report success while the selected interpreter still uses the affected emSign roots. The reviewed lockfile already selects this version; an existing runtime still has to be rebuilt or updated as described under Upgrade.
+- Extend that preflight to the other security floors declared by both manifests: an interpreter with `requests` below 2.34.2 or `idna` below 3.15 (CVE-2026-45409) is likewise rejected before services stop instead of leaving a stale package in place. A contract test keeps the installer floors equal to `pyproject.toml`.
+- Require `paho-mqtt>=2.0.0` in the installer preflight as well. Version 1.x imports but lacks the `CallbackAPIVersion` API used by the MQTT bridge, so an update could otherwise stop services and fail only during startup.
+- Reject out-of-range `TOU_EXPENSIVE_START_HOUR`/`TOU_EXPENSIVE_END_HOUR` bootstrap values at startup. A value outside the GX settings range failed `AddSetting` and left the fallback policy blocking forced charging indefinitely. Fractional hours are rejected instead of being truncated by `int()` into a different valid hour.
+- Accept valid PEP 440 post/local release suffixes in the installer version check while continuing to reject prereleases, so a compliant patched package does not block an update.
+- Apply the configured expensive-hours window to `charge_battery` from MQTT, desktop and local controls as well as forecast pre-charge. Keep the requested flag so charging can resume outside the window while ordinary regulation continues during it.
+- Recheck forced charging at the write boundary and when holding a backup-meter sample, so a previously calculated charging command cannot bypass a new expensive interval. Refresh tariff settings and timezone in the background; unavailable or expired policy data pauses forced charging.
+- Move Home Assistant dump-load commands used by `minimize_charging` off the control cycle. Bound pending work and discard superseded or expired requests so an unavailable Home Assistant does not stall grid regulation or replay an old command backlog.
+- Reject non-finite or out-of-range water/vehicle percentages and invalid pump/valve states as unknown readings. Preserve valid wallbox power when vehicle SoC is invalid, and use monotonic clocks for water/EV cache expiry.
+- Persist the battery daily-energy accumulator with a calendar date as well as the legacy day-of-year. A file from a previous year that shares yesterday's day-of-year is no longer promoted to "yesterday" after a new-year restart; legacy files remain readable.
+- Keep console rendering available with explicitly labelled UTC timestamps if the configured display timezone cannot be loaded; invalid water/vehicle percentages display as unknown. The display fallback does not change TOU policy.
+- Align device requirements with package metadata by including the required MQTT client and removing unused `msgpack`. Align pre-commit Ruff with the locked CI version, and correct outdated EV-control and release-evidence documentation.
+
+### Changed
+
+- Refresh GitHub Actions and reusable workflow pins, and update the isolated ARMv7 TLS artifact builder to the hash-pinned setuptools 84.1.0 wheel.
+
+### Upgrade
+
+Updating application files alone does not update a running Python environment. Prepare and validate the complete dependency set from this release's lockfile and authenticated TLS bundle in a new private runtime before the controlled service update. Do not replace the firmware's shared Python packages. Preserve the active configuration, site-meter binding, tariff, control modes, limits and override; retain the previous package and runtime selector for rollback. Verify the selected interpreter's certifi version, native D-Bus/GI imports and fresh telemetry after switching. Existing local configuration and tariff formats remain compatible. The optional `power-limits.json` stores explicitly saved limits and takes precedence over `POWER_LIMIT_MIN`/`POWER_LIMIT_MAX` in local configuration; ordinary upgrades do not create this override. Desktop/MQTT limit changes now persist by default (`persist: false` keeps a change temporary). NoEV house-support behavior is unchanged from 1.23.9.
+
+Review the GUI expensive-hours settings before enabling `charge_battery`: it no longer bypasses that window. Explicit numeric setpoints and timed setpoint overrides retain their operator-controlled behavior; battery safety and ordinary solar/house regulation remain separate from this forced-charge policy. Verify the exact beta on the target device before relying on it for unattended control.
+
+### Security
+
+The certifi floor removes the affected emSign CA roots identified by GHSA-6q48-6c7w-9gw2 from newly resolved application environments. Setuptools 84.1.0 addresses GHSA-xmj3-9gf7-h52w in the build dependency; the advisory's legacy Windows wheel-extraction path was not demonstrated on this Linux builder. These changes do not automatically remediate an already installed runtime. Acceptance of the exact release assets on the target device remains required.
+
+## [1.23.9] - 2026-10-19
+
+### Added
+
+- Support an explicitly selected private Python environment for the controller, log forwarder and installer checks. New application dependencies can be prepared before the update without replacing Python packages used by other Venus OS services.
+
+### Fixed
+
+- Preserve unavailable EV site-meter power as unknown instead of treating it as a measured zero. With `DO_NOT_SUPPLY_CHARGER` enabled, normal house-load regulation continues when `ONLY CHARGING` and `NO FEED` are both off; a diagnostic makes the temporarily unavailable EV exclusion explicit.
+- Remove the separate EV-exclusion solar-only cap so a valid EV reading can be excluded while the battery supplies the house. `ONLY CHARGING` keeps its own discharge limit, and `NO FEED` keeps its existing target.
+- Apply the unknown-EV nonnegative setpoint floor only when either of those restricting modes is active. Recheck the reading and all governing flags at the write boundary, replace stale availability diagnostics, and report incompatible negative-only limits. Explicit manual commands and grid-loss watchdog ownership retain their existing behavior.
+
+### Upgrade
+
+Preserve the existing site-meter binding and active configuration when updating. Prepare and validate the supported Python dependencies before stopping the controller; a private runtime is opt-in through the device-local `runtime-python` selector described in `docs/tls-dependencies.md`. Retain the previous package and selector for rollback, and verify operation on the target device. Control flags are process state: record their current values before the controlled restart and explicitly restore and verify any active modes afterwards. The guard does not establish the accuracy of a finite nonnegative meter reading and does not use vehicle telemetry as a fallback. While the site reading is unavailable and both restricting modes are off, some EV load may be supplied as part of normal regulation.
+
+### Security
+
+This is an automatic-control safety correction, not a claimed security vulnerability fix. The optional runtime selector is restricted to a private, root-owned device setting and a bounded runtime path; an invalid selection fails closed rather than silently running a different interpreter. Application authentication and permissions are unchanged. Automated validation does not replace acceptance of the exact release candidate on the target device.
+
+## [1.23.8] - 2026-10-18
+
+### Changed
+
+- Route Dependabot metadata approval through the trusted default branch while preserving the existing author and review policy.
+- Refresh the documented dashboard preview and shared CI workflow pins.
+- Use uv 0.12.18 in Linux validation and release security jobs, matching the maintained shared generator.
+
+### Upgrade
+
+Use the existing installation procedure and preserve configuration. No runtime interfaces or data formats change.
+
+### Security
+
+The uv update includes the upstream Windows wheel-extraction fix. These jobs run on Linux; this release does not claim a corresponding application runtime vulnerability. Existing device acceptance remains required.
+
+## [1.23.7] - 2026-10-17
+
+### Changed
+
+- Replace stale service-discovery handoff notes with maintained operating and architecture guidance.
+- Remove obsolete local drafts and link source-bound RC fuzzing results.
+
+### Upgrade
+
+Use the existing installation procedure and preserve configuration. Service-discovery behavior and runtime interfaces are unchanged.
+
+### Security
+
+This documentation maintenance release introduces no new security policy or vulnerability fix. Existing device acceptance remains required.
+
+## [1.23.6] - 2026-10-14
+
+### Changed
+
+- Validate each public release candidate with bounded, network-isolated fuzz campaigns against its exact source revision.
+- Require positive engine execution counts, instrumented production code and validated seed corpora; retain source-bound reports and diagnostic evidence.
+- Run deterministic seed and configuration checks in ordinary CI without starting mutation campaigns on betas.
+
+### Upgrade
+
+Use the existing installation procedure, preserve local configuration and keep the previous accepted package for rollback. This maintenance release updates release validation and does not change the application configuration format. Deployment and applicable device or integration acceptance remain separate from publication.
+
+### Security
+
+The release gate rejects absent or invalid fuzz evidence and unsafe seed inputs. No application vulnerability or new target-device acceptance is claimed by these tooling changes.
+
+## [1.23.5] - Candidate series, started 2026-10-06
+
+### Release candidate validation
+
+- Require bounded fuzzing on public release candidates, with source-bound reports and retained diagnostics; beta and ordinary CI do not run mutation campaigns.
+
+### Added
+- Read-only [D-Bus diagnostic tools](docs/dbus-diagnostics.md) for saved timing
+  and writer provenance records, with bounded runtime inventory verification.
+- Separate Home Assistant token files and documented Loki netrc credential
+  rotation, so credentials can be replaced without editing ordinary configuration.
+- Signed source and optional ARMv7 dependency payloads, with fixed publisher,
+  workflow and source-commit verification. Historical unsigned releases remain
+  unsigned; follow [signature verification](docs/release-signatures.md).
+- Standard `make install` / `make uninstall` entry points and isolated `DESTDIR`
+  staging. Native CFFI builds check repeatability and preserve requested debug
+  information; a separate sanitizer job exercises native memory access.
+- Plain terminal output through `NO_COLOR` and explicit valve-state text.
+
+### Fixed
+- Reject non-object or oversized MQTT commands, non-finite control values,
+  malformed solar summaries and invalid Home Assistant entity paths before
+  changing accepted state or issuing an HTTP request.
+- Fail closed when an explicitly authenticated Loki configuration would use
+  the standard-library transport, which does not implement netrc authentication.
+- Require at least RSA 2048 for operator SSH deployment/restart, preserving
+  stronger configured minima and using fresh authenticated connections.
+- Enforce exact certificate-key minima on Home Assistant and both Loki HTTPS
+  transports before sending headers or logs, including RSA 2048 bits throughout
+  the verified chain. OpenSSL security level 2 alone accepted a 2047-bit root.
+- Publish unknown battery voltage, current, power and SoC as null when the
+  source is absent, disconnected, incomplete or stale, and display an em dash
+  in the console. Preserve real zero measurements.
+- Report battery source and availability separately from physical sample age.
+  Use upstream MQTT timestamps when available; a local D-Bus read is not a new
+  physical measurement. Clear stale chain SoC instead of retaining it forever.
+- Skip dump-load decisions when battery power is unavailable.
+- Ignore SmartShunt readings received while disconnected. Require fresh readings
+  after reconnecting, and reject in-flight poll or seed responses superseded by
+  a newer signal or source-owner change. Read values and availability coherently.
+- Preserve observed freshness/completeness requirements when a later native
+  metadata read fails, instead of treating the source as a legacy battery.
+- Recover the metrics listener after delayed network availability and preserve
+  queued Loki log delivery during temporary connection failures.
+- Keep console replay and Home Assistant cleanup failures from silently hiding
+  connection problems. Serialize creation and reset of the D-Bus singleton.
+- Bound asynchronous regression-test waits and restore scheduled Trivy reports.
+
+### Upgrade
+- `HA_TOKEN` remains supported. For new installations or credential migration,
+  provision a private `HA_TOKEN_FILE` outside the application directory; an
+  invalid selected file stops startup instead of reusing an inline token. See
+  [credential operations](docs/credentials.md) before a controlled restart.
+- Fractional manual setpoints, boolean numeric values and malformed forecast
+  metadata are now rejected. Valid integer setpoints, numeric interval strings
+  and partial daily MQTT forecasts retain their documented behavior.
+- Authenticated Loki should use Requests with an explicit private `NETRC` path
+  in the log-forwarder service environment. The optional urllib fallback rejects
+  that configuration; install the declared Requests dependency before migration.
+- Install the new `cryptography` dependency and verify its native wheel/runtime
+  compatibility before updating; the installer checks it before stopping the
+  controller. HTTPS fails closed without a verified-chain API or supported key.
+  Existing plaintext HTTP/MQTT behavior is unchanged. See
+  [the security design](docs/security-design.md) for CA/proxy and platform limits.
+- Existing site configuration remains in `local_config.py`; preserve this file
+  when updating. Unavailable battery values are now JSON null rather than zero,
+  so dashboard and automation consumers must distinguish missing data from a
+  measured zero. Use `--dry-run` for the first observation on a test installation.
+- The supported project interpreter is Python 3.12. Install dependencies from the
+  current manifests/lockfile; updating source without its dependencies does not
+  apply the dependency security fix below.
+- Candidate releases require target-device acceptance before production use.
+  Automated tests and mock integration do not establish physical safety.
+
+### Security
+- Raise the minimum `idna` version to 3.15 in both runtime dependency manifests,
+  excluding CVE-2026-45409 / GHSA-65pc-fj4g-8rjx. The lockfile resolves 3.18.
+  This is a dependency vulnerability, not an assigned vulnerability in the
+  Inverter Control application itself.
+- Use fixed D-Bus executable paths in the daemon to prevent command substitution
+  through an unexpected PATH. Validate complete Bandit results at every severity
+  and exercise bounded tariff imports with an Atheris fuzz target.
+- Publish human-readable release changes, upgrade guidance, and security notes
+  from the changelog at the exact package source commit. Missing notes block
+  publication for releases opting into this requirement.
+- Install private site configuration and tariff files with owner-only
+  permissions and reject unsafe symlink destinations before copying them.
+  Retire the legacy TLS helper instead of offering its obsolete key-generation
+  defaults.
+
+### Documentation
+- Document maintainer responsibilities, contribution rights, continuity gaps,
+  a one-year roadmap, accessibility limits and a security assurance case.
+- Refresh contributor, development, security, and interface guidance for the
+  OpenSSF Best Practices self-assessment. The documentation is evidence for the
+  assessment, not a claim of certification or independent hardware review.
+
+### Validation
+- Cover delayed and disconnected sources, null readings, stale local reads,
+  frozen upstream timestamps and recovery, valid zero SoC, and console output.
+- Original battery-telemetry change, before later candidate fixes: the Python
+  3.12 suite passed 1667 tests and 15 subtests with 92.24% coverage. This is the
+  historical validation scope, not the result for the latest source.
+- Review follow-up: deterministic disconnect/reconnect and interleaving regressions
+  cover native reads, CLI reads, synchronous fallback, and reconnect seeding.
+  This follow-up is included in the release; it has not been installed on Cerbo.
+
+## [1.23.4] - 2026-10-03
+
+### Added
+- Optional backup grid-submeter selection and bounded submeter trim during
+  settled grid holds; site-specific configuration controls their use.
+- Editable electricity tariffs with persistent SetupHelper configuration and
+  deployment support, plus daily energy tracking from the physical grid meter.
+- Explicit ESS profile/power commands, a daemon-owned setpoint override, and
+  additional D-Bus write/stage timing diagnostics for soak-test analysis.
+
+### Fixed
+- Keep auxiliary reads, display updates, MQTT diagnostics, and logging out of
+  timing-sensitive control and hardware-write paths.
+- Serialize native writes with their CLI fallback, apply active power limits
+  to automatic writes, and preserve grid-source transition reasons on recovery.
+- Reject stale D-Bus owners, replayed MQTT commands, expired precharge requests,
+  and malformed precharge journals instead of treating them as accepted work.
+- Use bounded coordinated shutdown for workers and one-shot runs. Preserve
+  service availability through watchdog backoff and validate startup liveness.
+- Preserve unknown grid-energy values and device-local metrics configuration.
+
+### Upgrade
+- Use Python 3.12 and preserve the site's private `local_config.py` and tariff
+  file. Review the new optional backup-meter, trim, and override settings before
+  enabling them; a branch-circuit meter is not a substitute for a whole-grid meter.
+- Consumers of grid energy must handle unavailable values separately from zero.
+  Recheck MQTT command/acknowledgment behavior against the interface documentation.
+- Observe a target installation in dry-run before any controlled live test.
+  Stable promotion copied verified RC package bytes; it did not itself perform
+  physical hardware testing.
+
+### Security
+- Bound webhook request handling and queued precharge expiry; reject malformed
+  persisted requests and replayed commands. These changes reduce invalid or
+  stale input reaching control decisions.
+- This retrospective summary identifies no assigned application CVE from the
+  reviewed changes. That statement is not a claim that the release has no
+  vulnerabilities or that its historical dependencies remain current.
+
+### Release process
+- Freeze candidate versions before building, validate artifact receipts, and
+  retain full CI when a stable version closes a candidate cycle.
+- These notes were reconstructed from the merged changes for the 2026-10-03
+  release; no new testing or package rebuild is implied by their publication.
+
 ## [1.23.3] - 2026-09-12
 
 ### Fixed

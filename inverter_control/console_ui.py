@@ -3,13 +3,10 @@ Console UI for Inverter Control
 Handles formatting and terminal updates
 """
 
-from datetime import datetime
+import math
+from datetime import UTC, datetime
 from typing import Any
-
-try:
-    from zoneinfo import ZoneInfo
-except ImportError:
-    from backports.zoneinfo import ZoneInfo
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from .config import (
     ENABLE_ACLOADS,
@@ -30,6 +27,14 @@ class ConsoleUI:
         self.victron = victron_interface
         self.water = water_reader  # WaterSystemReader or None (test mode)
         self.evcharger = evcharger_reader  # EvChargerReader or None (test mode)
+        try:
+            self._timezone = ZoneInfo(TIMEZONE)
+            self._timezone_suffix = ""
+        except (ZoneInfoNotFoundError, ValueError, TypeError):
+            # Minimal runtimes may lack the IANA database. Resolve once, outside
+            # the control loop, and label the display fallback without changing TOU.
+            self._timezone = UTC
+            self._timezone_suffix = " UTC"
 
     def format_line(  # pylint: disable=too-many-arguments
         self,
@@ -40,18 +45,20 @@ class ConsoleUI:
         filtered_gt: float,
     ) -> str:
         """Format console output matching original style"""
-        now = datetime.now(ZoneInfo(TIMEZONE)).strftime("%H:%M:%S")
+        now = datetime.now(self._timezone).strftime("%H:%M:%S") + self._timezone_suffix
 
         g1, g2, gt = sys_data["g1"], sys_data["g2"], sys_data["gt"]
         t1, t2, tt = sys_data["t1"], sys_data["t2"], sys_data["tt"]
-        bv = sys_data.get("bv", 0)
+        bv = sys_data.get("bv")
+        voltage_text = f"{bv:.2f}" if bv is not None else "—"
 
         # Grid/Usage section
         net_usage = int(self.ha.get_sensor("net_usage", gt))
         home_total = int(self.ha.get_vue_sensor("total", tt))
         smooth_str = f"[{int(filtered_gt)}]" if abs(gt - filtered_gt) > 10 else ""
 
-        grid_str = f"{C.GREEN}g:{gt}{smooth_str}({g1}+{g2}){net_usage}{C.RESET}"
+        phases = "submeter total" if sys_data.get("_grid_total_only") else f"{g1}+{g2}"
+        grid_str = f"{C.GREEN}g:{gt}{smooth_str}({phases}){net_usage}{C.RESET}"
         usage_str = f"{tt}({t1}+{t2}) tt:{home_total}"
 
         # Extracted sections
@@ -63,22 +70,27 @@ class ConsoleUI:
         line = (
             f"{now}{flags}>{C.CYAN}{setpoint}{C.RESET}({previous_setpoint}) "
             f"{grid_str}\t{usage_str} {battery_str} "
-            f"{solar_str} {loads_str} {extra_str} {bv:.2f}"
+            f"{solar_str} {loads_str} {extra_str} {voltage_text}"
         )
 
         return line
 
     def _fmt_battery_section(self, sys_data: dict[str, Any]) -> str:
-        bp = sys_data.get("bp", 0)
+        bp = sys_data.get("bp")
+        bp = bp if bp is not None else "—"
         battery_socs = sys_data.get("battery_socs", [])
-        soc1 = int(battery_socs[0]) if len(battery_socs) > 0 else 0
-        soc2 = int(battery_socs[1]) if len(battery_socs) > 1 else 0
+        soc1 = (
+            int(battery_socs[0]) if len(battery_socs) > 0 and battery_socs[0] is not None else "—"
+        )
+        soc2 = (
+            int(battery_socs[1]) if len(battery_socs) > 1 and battery_socs[1] is not None else "—"
+        )
         # Calculate compensation voltage locally from D-Bus (was HA sensor)
         # Approximation: voltage sag/rise under load as % of nominal
-        bv = sys_data.get("bv", 48.0)
-        bc = sys_data.get("bc", 0.0)
-        comp_v = 0
-        if bv > 0 and bc != 0:
+        bv = sys_data.get("bv")
+        bc = sys_data.get("bc")
+        comp_v = "—" if bv is None or bc is None else 0
+        if bv is not None and bc is not None and bv > 0 and bc != 0:
             # Internal resistance estimate * current / nominal voltage * 100
             # Typical LiFePO4 IR ~ 0.01-0.02 ohm per cell * 16 cells = 0.16-0.32 ohm
             ir_est = 0.24  # ohm
@@ -130,22 +142,40 @@ class ConsoleUI:
                 loads_parts.append(f"{val}{name}")
         return " ".join(loads_parts)
 
+    @staticmethod
+    def _percentage(value: Any) -> int | None:
+        if type(value) not in (int, float):
+            return None
+        try:
+            return int(value) if math.isfinite(value) and 0 <= value <= 100 else None
+        except OverflowError:
+            return None
+
+    @staticmethod
+    def _fmt_water_section(wstate: dict[str, Any]) -> str:
+        """Format the water level and a valve state that also works without color."""
+        level = ConsoleUI._percentage(wstate.get("water_level"))
+        valve = wstate.get("water_valve")
+        valve_text = "unknown"
+        if type(valve) is bool:
+            valve_text = "open" if valve else "closed"
+        if level is None:
+            level_text = f"{C.YELLOW}--%{C.RESET}"
+        else:
+            color = C.RED if valve is True else C.YELLOW
+            level_text = f"{color}{int(level)}%{C.RESET}"
+        return f"{level_text} valve={valve_text}"
+
     def _fmt_extra_info(self) -> str:
         parts = []
 
         # Water (dbus-pump via D-Bus; level in %)
         if ENABLE_WATER and self.water is not None:
-            wstate = self.water.read()
-            level = wstate["water_level"]
-            if level is None:
-                parts.append(f"{C.YELLOW}--%{C.RESET}")
-            else:
-                color = C.RED if wstate["water_valve"] else C.YELLOW
-                parts.append(f"{color}{int(level)}%{C.RESET}")
+            parts.append(self._fmt_water_section(self.water.read()))
 
         # Car (D-Bus evcharger reader; not HA)
         if ENABLE_EV and self.evcharger is not None:
-            car_soc = self.evcharger.read().get("car_soc")
+            car_soc = self._percentage(self.evcharger.read().get("car_soc"))
             if car_soc is None:
                 parts.append(f"{C.YELLOW}--%{C.RESET}")
             else:
@@ -153,7 +183,7 @@ class ConsoleUI:
         elif ENABLE_EV:
             parts.append(f"{C.YELLOW}--%{C.RESET}")
 
-        return "".join(parts)
+        return " ".join(parts)
 
 
 def fmt_appliance_time(t):

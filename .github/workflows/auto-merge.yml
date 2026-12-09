@@ -1,29 +1,32 @@
+# Read trusted base metadata only; do not check out or execute PR code.
 name: Auto Merge PRs
-
-# Same-repository PRs bootstrap from the branch; forks use trusted base metadata.
-# Never check out or execute pull request code.
-on:
-  pull_request:
-    types: [opened, synchronize, reopened, ready_for_review, labeled, unlabeled, edited, converted_to_draft]
+'on':
   pull_request_target:
-    types: [opened, synchronize, reopened, ready_for_review, labeled, unlabeled, edited, converted_to_draft]
-
+    types:
+      - opened
+      - synchronize
+      - reopened
+      - ready_for_review
+      - labeled
+      - unlabeled
+      - edited
+      - converted_to_draft
 permissions:
   contents: read
-  pull-requests: write
-
 concurrency:
-  group: '${{ github.workflow }}-${{ github.event_name }}-${{ github.event.pull_request.number }}'
-  cancel-in-progress: true
-
+  group: automerge-${{ github.event.pull_request.number }}-${{ (github.event.action != 'edited' || github.event.changes.base) && 'state' || github.run_id }}${{ ((github.event.action == 'unlabeled' && github.event.label.name == 'automerge') || github.event.action == 'converted_to_draft' || (github.event.action == 'edited' && github.event.changes.base)) && format('-withdrawal-{0}', github.run_id) || '' }}
+  cancel-in-progress: false
 jobs:
   auto-merge:
+    permissions:
+      contents: read
+      pull-requests: write
     if: >-
-      ((github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository) ||
-       (github.event_name == 'pull_request_target' && github.event.pull_request.head.repo.full_name != github.repository)) &&
-      contains(fromJSON('["4alvit","californiantiramisu","dependabot[bot]","renovate[bot]"]'), github.event.pull_request.user.login) &&
-      contains(github.event.pull_request.labels.*.name, 'automerge') &&
-      !github.event.pull_request.draft
-    uses: victron-venus/venus-os-ci-toolkit/.github/workflows/auto-merge.yml@3d88973b6ff0d8895f98e608d66c2815a47e5dff
+      (github.event.action != 'edited' || github.event.changes.base) &&
+      contains(fromJSON('["4alvit","californiantiramisu","dependabot[bot]","renovate[bot]"]'), github.event.pull_request.user.login)
+    uses: victron-venus/venus-os-ci-toolkit/.github/workflows/auto-merge.yml@815827a27674ca813f66757fbdba2ac60e729e26 # main
+    with:
+      native-auto-merge: true
+      required-status-checks: CodeQL,SonarCloud Code Analysis
     secrets:
       BOT_PAT: ${{ secrets.BOT_PAT }}

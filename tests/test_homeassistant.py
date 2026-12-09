@@ -13,6 +13,22 @@ sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 from inverter_control import homeassistant
 
 
+def test_failed_session_close_is_not_reported_as_success():
+    client = object.__new__(homeassistant.HomeAssistantClient)
+    client._thread = None
+    client._dump_load_thread = None
+    client.request_stop = MagicMock()
+    client._session = MagicMock()
+    client._session.close.side_effect = OSError("close failed")
+    assert client.stop() is False
+
+
+@pytest.mark.parametrize("value", ["NaN", "Infinity", "-Infinity", "x:y:z", {}, []])
+def test_invalid_duration_is_rejected(value):
+    client = object.__new__(homeassistant.HomeAssistantClient)
+    assert client._parse_duration(value) == 0
+
+
 class TestHomeAssistantClient:
     """Test HomeAssistantClient class"""
 
@@ -57,7 +73,8 @@ class TestHomeAssistantClient:
         """Test initialization with disabled HA token"""
         with patch("inverter_control.homeassistant.HA_TOKEN", "your_token_here"):
             client = homeassistant.HomeAssistantClient()
-            # Should still be able to create client but ENABLE_HA will be False
+            assert client._connected is False
+            assert client.stop() is True
 
     def test_parse_numeric(self):
         """Test numeric parsing"""
@@ -201,10 +218,6 @@ class TestHomeAssistantClient:
 
     def test_parse_boolean_sensors(self):
         """Test boolean sensor parsing is now a no-op"""
-        data = {
-            "bool1": "on",
-            "binary1": "off",
-        }
         # No-op: must not raise, must not populate any cached state.
         self.client._parse_boolean_sensors()
         assert self.client.get_boolean() is False
@@ -235,10 +248,8 @@ class TestHomeAssistantClient:
 
         mock_fetch.side_effect = requests.exceptions.ConnectionError()
 
-        try:
+        with pytest.raises(requests.exceptions.ConnectionError):
             self.client._poll_all()
-        except requests.exceptions.ConnectionError:
-            pass
         # _poll_all doesn't set _connected=False - that happens in _poll_loop
         assert self.client._consecutive_failures == 0
 
@@ -264,7 +275,7 @@ class TestHomeAssistantClient:
     def test_control_dump_loads(self):
         """Test control dump loads"""
         with patch.object(self.client, "turn_on", return_value=True) as mock_on:
-            with patch.object(self.client, "turn_off", return_value=False) as mock_off:
+            with patch.object(self.client, "turn_off", return_value=False):
                 changed = self.client.control_dump_loads(turn_on=True)
                 assert changed == 2
                 assert mock_on.call_count == 2
@@ -418,7 +429,7 @@ class TestHomeAssistantClient:
     def test_control_dump_loads_mixed_results(self):
         """Test control_dump_loads with mixed results"""
         with patch("inverter_control.homeassistant.HA_DUMP_LOADS", ["load1", "load2", "load3"]):
-            with patch.object(self.client, "turn_on", side_effect=[True, False, True]) as mock_on:
+            with patch.object(self.client, "turn_on", side_effect=[True, False, True]):
                 changed = self.client.control_dump_loads(turn_on=True)
                 assert changed == 2
 

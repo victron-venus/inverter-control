@@ -3,7 +3,9 @@ Unit tests for Victron D-Bus Interface
 """
 
 import os
-import subprocess
+
+# Subprocess calls below use argument vectors with shell=False.
+import subprocess  # nosec B404
 import sys
 import time
 from unittest.mock import MagicMock, patch
@@ -13,6 +15,19 @@ import pytest
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 
 from inverter_control import victron
+
+
+def test_cli_ignores_untrusted_path(monkeypatch):
+    monkeypatch.setenv("PATH", "/untrusted")
+    client = object.__new__(victron.VictronDBus)
+    client.subprocess_calls = 0
+    result = MagicMock(returncode=0, stdout="42")
+    with patch.object(victron.subprocess, "run", return_value=result) as run:
+        assert client._safe_subprocess(["dbus-send", "--system"]) == "42"
+        assert run.call_args.args[0] == ["/usr/bin/dbus-send", "--system"]
+        assert not run.call_args.kwargs.get("shell", False)
+        assert client._safe_subprocess(["sh", "-c", "anything"]) is None
+        assert run.call_count == 1
 
 
 class TestVictronDBus:
@@ -150,7 +165,7 @@ class TestVictronDBus:
         def fake_run(cmd, **kwargs):
             result = MagicMock()
             result.returncode = 0
-            if cmd[0] == "dbus":
+            if cmd[0] == "/usr/bin/dbus":
                 # bus-name listing: one shunt battery + vebus + system
                 result.stdout = (
                     "com.victronenergy.battery.ttyUSB4\n"
@@ -217,7 +232,7 @@ class TestVictronDBus:
         assert data["g2"] == 0
         assert data["t1"] == 0
         assert data["tt"] == 0
-        assert data["bv"] == 0
+        assert data["bv"] is None
         assert data["gt"] == 0
         # Real signal value preserved.
         assert data["g1"] == 500
@@ -428,6 +443,7 @@ class TestVictronDBus:
             def side_effect(service, path):
                 values = {
                     "com.victronenergy.battery.mqtt_chain1": {
+                        "/Connected": "1",
                         "/Dc/0/Current": "5.0",
                         "/Dc/0/Voltage": "52.0",
                         "/Dc/0/Power": "260.0",
@@ -435,6 +451,7 @@ class TestVictronDBus:
                         "/TimeToGo": "3600",
                     },
                     "com.victronenergy.battery.mqtt_chain2": {
+                        "/Connected": "1",
                         "/Dc/0/Current": "-3.0",
                         "/Dc/0/Voltage": "51.0",
                         "/Dc/0/Power": "-153.0",
@@ -749,6 +766,7 @@ class TestVictronDBus:
         )
         v = object.__new__(victron.VictronDBus)  # No __init__ -> no poll thread
         v._safe_subprocess = MagicMock(return_value=sample_output)
+        v._native = None
         v._cached_battery_cell_data = {}
         v._chain_cell_counts = {}
         v._last_battery_cell_data_time = 0.0
@@ -802,6 +820,7 @@ class TestVictronDBus:
     def test_get_battery_cell_data_stale_cache_falls_back(self):
         """Test stale/empty cache falls back to the live D-Bus read"""
         v = object.__new__(victron.VictronDBus)  # No __init__ -> no poll thread
+        v._native = None
         v._cached_battery_cell_data = {}
         v._last_battery_cell_data_time = 0.0
         v._service_consecutive_fails = {}
@@ -822,6 +841,29 @@ class TestGetVictron:
 
     def teardown_method(self):
         victron.reset_victron_for_testing()
+
+    def test_concurrent_callers_create_one_client(self):
+        from concurrent.futures import ThreadPoolExecutor
+        from threading import Barrier
+        from time import sleep
+
+        ready = Barrier(8, timeout=2)
+
+        def construct(**_kwargs):
+            # Hardware discovery releases the GIL; simultaneous callers must
+            # not each start their own discovery/polling client.
+            sleep(0.02)
+            return MagicMock()
+
+        def get_client():
+            ready.wait()
+            return victron.get_victron(test_mode=True)
+
+        with patch.object(victron, "VictronDBus", side_effect=construct) as constructor:
+            with ThreadPoolExecutor(max_workers=8) as pool:
+                clients = list(pool.map(lambda _: get_client(), range(8)))
+            constructor.assert_called_once_with(test_mode=True)
+            assert all(client is clients[0] for client in clients)
 
     @patch("inverter_control.victron.subprocess.run")
     def test_get_victron_singleton(self, mock_run):

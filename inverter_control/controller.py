@@ -1,12 +1,15 @@
 """Main controller for grid-zero feed-in management."""
 
 import logging
+import math
+import threading
 import time
 import traceback
-from datetime import UTC, datetime
+from datetime import datetime
 from typing import Any
 
-import inverter_control.config as _config
+from inverter_control import config as _config
+from inverter_control.background_reader import BackgroundReader
 from inverter_control.config import (
     DRY_RUN,
     DVCC_CCL_CHANGE_RATE,
@@ -41,6 +44,7 @@ from inverter_control.config import (
     ENABLE_HA,
     ENABLE_WATER,
     ESS_EXTERNAL_WARN_MINUTES,
+    GRID_BACKUP_MAX_STEP,
     GRID_FILTER_TAU,
     GRID_SMOOTHING_DERIVED_TAU,
     LOOP_INTERVAL,
@@ -59,15 +63,24 @@ from inverter_control.config import (
 )
 from inverter_control.console_server import broadcast_line
 from inverter_control.console_ui import ConsoleUI
+from inverter_control.control_flags import CONTROL_FLAG_KEYS
 from inverter_control.dvcc import create_dvcc_from_config
 from inverter_control.evcharger import EvChargerReader
+from inverter_control.forecast_input import validate_forecast
 from inverter_control.grid_filter import GridFilter
 from inverter_control.homeassistant import get_ha
-from inverter_control.logic import SetpointCalculator, SystemState
+from inverter_control.logic import (
+    SetpointCalculator,
+    SystemState,
+    guard_unknown_ev_power,
+    valid_ev_site_power,
+)
 from inverter_control.metrics import CycleMetrics
+from inverter_control.power_limits import ABSOLUTE_LIMIT, write_power_limits
+from inverter_control.precharge import PrechargeInbox
 from inverter_control.prom_metrics import publish as prom_metrics_publish
+from inverter_control.submeter_trim import SubmeterTrim
 from inverter_control.victron import (
-    CONTROL_FLAG_KEYS,
     TOU_END_SETTING,
     TOU_START_SETTING,
     get_victron,
@@ -75,10 +88,11 @@ from inverter_control.victron import (
 from inverter_control.watchdog import HardwareWatchdog
 from inverter_control.water import WaterSystemReader
 from inverter_control.webhook_server import get_webhook_server
+from inverter_control.write_diagnostics import EVENT_LEVELS
 
 logger = logging.getLogger("inverter-control")
 
-# How often the GUI-editable TOU settings are re-read from localsettings
+# Background refresh cadence for GUI-editable TOU settings and timezone.
 TOU_SETTING_TTL_SECONDS = 60.0
 
 # A control-cycle stage taking longer than this (ms) is flagged as slow in the
@@ -93,8 +107,8 @@ STAGE_SLOW_MS = 300.0
 # reads only the values it truly needs (system data, mppt/pv totals, inverter
 # power, grid-smoothing home total, and the setpoint booleans) at full speed.
 # Everything else in update_state is telemetry/display-only — acloads, full
-# battery & MPPT charger detail, EV/car charge, water level, non-setpoint HA
-# booleans, ESS mode, and daily stats — which is NOT used to derive the setpoint,
+# battery & MPPT charger detail, EV/car charge, water level, HA connection
+# status, ESS mode, and daily stats — which is NOT used to derive the setpoint,
 # so a 3-5 second staleness is acceptable. This cadence decouples that non-critical
 # work from the hot path: the heavy reads behind it already refresh on their own
 # 2s/5s/10s TTLs in the background poll thread, and the remaining per-build
@@ -132,20 +146,30 @@ class InverterController:
         self._start_time = time.time()
         self.dry_run = dry_run if dry_run is not None else DRY_RUN
         self.victron = get_victron()
-        self.ha = get_ha()
-        self._internal_booleans = dict.fromkeys(CONTROL_FLAG_KEYS, False)
+        self.ha = get_ha(vue_native_get=self.victron.dbus_get_connected)
+        self._control_flags = dict.fromkeys(CONTROL_FLAG_KEYS, False)
 
         # Water comes from dbus-pump D-Bus services (no HA). In test mode the
         # victron client never touches the bus, so skip the reader entirely.
-        self.water: WaterSystemReader | None = None
+        self.water: BackgroundReader | None = None
         if not getattr(self.victron, "_test_mode", False):
-            self.water = WaterSystemReader(self.victron.dbus_get)
+            water = WaterSystemReader(self.victron.dbus_get)
+            self.water = BackgroundReader(
+                lambda: water.read(force=True),
+                {"water_level": None, "water_valve": None, "pump_switch": None},
+                name="water-reader",
+            )
 
         # EV charger / vehicle from D-Bus (dbus-evcharger + dbus-ev). Same
         # test-mode guard as water; no HA dependency.
-        self.evcharger: EvChargerReader | None = None
+        self.evcharger: BackgroundReader | None = None
         if not getattr(self.victron, "_test_mode", False):
-            self.evcharger = EvChargerReader(self.victron.dbus_get, self.victron.get_service_names)
+            evcharger = EvChargerReader(self.victron.dbus_get, self.victron.get_service_names)
+            self.evcharger = BackgroundReader(
+                lambda: evcharger.read(force=True),
+                {"ev_power": None, "car_soc": None, "ev_charging_kw": None},
+                name="ev-reader",
+            )
 
         # Load UI configuration
         from inverter_control.config import (
@@ -153,10 +177,24 @@ class InverterController:
         )
 
         self.ui_config = get_ui_config()
+        from .tariff_service import TariffService  # pylint: disable=import-outside-toplevel
+
+        self.tariff = TariffService(self.ui_config.get("electricity_tariff"))
+        from .ess_modes import EssSelection
+
+        self.ess_selection = EssSelection()
 
         # Initialize Logic and UI components
         config_dict = {k: getattr(_config, k) for k in _config.EXPORTED_KEYS}
         self.calculator = SetpointCalculator(config_dict)
+        self.submeter_trim = SubmeterTrim(
+            enabled=_config.SUBMETER_TRIM_ENABLED is True,
+            expected_service=_config.GRID_BACKUP_SERVICE,
+        )
+        self._trim_decision = None
+        self._trim_context = None
+        self._trim_mode_generation = 0
+        self._trim_history_mode_generation = 0
         self.console = ConsoleUI(self.ha, self.victron, self.water, self.evcharger)
 
         # Background grid EMA filter (owns filtered_gt; started with the main
@@ -187,15 +225,27 @@ class InverterController:
         self.delay = 0  # Delay counter for load switching
         self.filtered_gt: float | None = None
         self._grid_inputs_invalid = False
+        self._control_grid_selection = 0
+        self._last_backup_measurement = None
+        self._last_backup_charge_source: str | None = None
+        # (value, monotonic time) of the ramped fallback sample fed to the loop.
+        self._backup_ramp: tuple[float, float] | None = None
 
         self.loop_count = 0
+        self.last_cycle_failed = False
         self.state: dict[str, Any] = {}
         self.last_console_line = None
         self._solar_forecast: dict[str, Any] | None = None
 
         # Pre-charge state (triggered by solar-forecast webhook)
         self._pre_charge_requested = False
+        self._precharge = PrechargeInbox(
+            None
+            if getattr(self.victron, "_test_mode", False)
+            else "/data/inverter-control/precharge-requests.json"
+        )
         self._pre_charge_horizon_hours = 24
+        self._pre_charge_expires_at = 0.0
 
         # Sustained "ESS not in External control" tracker: GX silently ignores
         # AcPowerSetpoint outside Hub4Mode=3, so live control becomes a no-op.
@@ -203,9 +253,16 @@ class InverterController:
         self._ess_warn_last_time = 0.0
         self._ess_notification_active = False
 
-        # TOU window settings cache (see _tou_hours)
-        self._tou_cache: tuple[int, int] | None = None
-        self._tou_cache_time = 0.0
+        # Settings I/O never runs in the control cycle or under the write lock.
+        self.tou = BackgroundReader(
+            self._read_tou_settings,
+            {"start": None, "end": None, "timezone": None},
+            name="tou-settings",
+            interval=TOU_SETTING_TTL_SECONDS,
+            max_age=3 * TOU_SETTING_TTL_SECONDS,
+        )
+        self._calculated_charge_source: str | None = None
+        self._last_setpoint_charge_source: str | None = None
         if not getattr(self.victron, "_test_mode", False):
             self.victron.ensure_tou_settings(
                 _config.TOU_EXPENSIVE_START_HOUR, _config.TOU_EXPENSIVE_END_HOUR
@@ -225,13 +282,37 @@ class InverterController:
         self._last_chargers_time = 0.0
         self._last_update_state_time = 0.0
 
+        self.telemetry = BackgroundReader(
+            self._read_display_telemetry,
+            {
+                "battery_socs": [],
+                "inv_state": "unknown",
+                "batteries": [],
+                "mppt_chargers": [],
+                "loads": {},
+                "ess_mode": {},
+                "daily_stats": {},
+            },
+            name="display-telemetry",
+            interval=2.0,
+            max_age=8.0,
+        )
+
         # Dynamic settings (overridable)
         self.power_limit_min = POWER_LIMIT_MIN
         self.power_limit_max = POWER_LIMIT_MAX
+        self._power_limits_update_lock = threading.Lock()
         self.loop_interval = LOOP_INTERVAL
         # Rolling latency metrics for hardware-run benchmarking (see metrics.py)
         self.metrics = CycleMetrics()
-        self._last_perf_snapshot = 0.0
+        self._last_perf_snapshot = None
+        self.performance = BackgroundReader(
+            self._read_performance,
+            {},
+            name="performance-telemetry",
+            interval=5.0,
+            max_age=15.0,
+        )
 
         # DVCC Calculator for dynamic battery current limits (SoC & Cell Temp curves)
         if DVCC_ENABLED:
@@ -284,7 +365,9 @@ class InverterController:
             dry_run=self.dry_run,
             get_setpoint=lambda: self.previous_setpoint,
             grid_loss_hold_seconds=_config.GRID_LOSS_HOLD_SECONDS,
+            diagnostics=self.victron.write_diagnostics,
         )
+        self._control_history_generation = self._watchdog.control_generation()
 
         # Webhook server for pre-charge triggers from solar-forecast
         self._webhook_server = get_webhook_server(
@@ -296,142 +379,136 @@ class InverterController:
         self._webhook_server.start()
 
     def set_loop_interval(self, interval: float) -> float:
+        if type(interval) not in (int, float) or not math.isfinite(interval):
+            raise ValueError("Loop interval must be a finite number")
         self.loop_interval = max(0.1, min(5.0, interval))
         logger.info(f"Loop interval changed to {self.loop_interval}s")
         return self.loop_interval
 
-    def set_power_limits(self, min_val: int, max_val: int) -> dict[str, int]:
-        self.power_limit_min = max(min_val, -3000)
-        self.power_limit_max = min(max_val, 3000)
-        # Update calculator limits
-        self.calculator.power_limit_min = self.power_limit_min
-        self.calculator.power_limit_max = self.power_limit_max
-        logger.info(f"Power limits changed to [{self.power_limit_min}, {self.power_limit_max}]")
-        return {"min": self.power_limit_min, "max": self.power_limit_max}
+    def get_power_limits(self) -> dict[str, int]:
+        with self._watchdog._lock:
+            return {"min": self.power_limit_min, "max": self.power_limit_max}
+
+    def set_power_limits(
+        self, min_val: int, max_val: int, *, persist: bool = False
+    ) -> dict[str, int]:
+        if type(min_val) is not int or type(max_val) is not int or min_val > max_val:
+            raise ValueError("Power limits must be ordered integers")
+        applied = {
+            "min": max(-ABSOLUTE_LIMIT, min(ABSOLUTE_LIMIT, min_val)),
+            "max": max(-ABSOLUTE_LIMIT, min(ABSOLUTE_LIMIT, max_val)),
+        }
+        # Serialize saves with updates, but never hold the actuator lock for I/O.
+        # A failed save leaves the active limits and calculator untouched.
+        with self._power_limits_update_lock:
+            if persist:
+                write_power_limits(applied)
+            with self._watchdog._lock:
+                self.power_limit_min = applied["min"]
+                self.power_limit_max = applied["max"]
+                self.calculator.power_limit_min = self.power_limit_min
+                self.calculator.power_limit_max = self.power_limit_max
+                self._trim_mode_generation += 1
+        logger.info(f"Power limits changed to [{applied['min']}, {applied['max']}]")
+        return applied
+
+    def set_dry_run(self, enabled: bool) -> bool:
+        with self._watchdog._lock:
+            if self.dry_run != enabled:
+                self._trim_mode_generation += 1
+            self.dry_run = enabled
+            self._watchdog.dry_run = enabled
+            # toggle_dry_run also owns this lock; sinks must run off the write path.
+            self._watchdog._record_diagnostic("dry_run_changed", dry_run=enabled)
+            return self.dry_run
 
     def toggle_dry_run(self) -> bool:
-        self.dry_run = not self.dry_run
-        self._watchdog.dry_run = self.dry_run
-        mode = "DRY-RUN" if self.dry_run else "LIVE"
-        logger.info(f"Mode changed to {mode}")
-        return self.dry_run
+        with self._watchdog._lock:
+            return self.set_dry_run(not self.dry_run)
+
+    def select_ess_mode(self, payload: dict) -> None:
+        def write(mode):
+            with self._watchdog._lock:
+                if self.dry_run:
+                    raise RuntimeError("ESS changes are unavailable in DRY mode")
+                self.victron.select_ess_mode(mode)
+                self._trim_mode_generation += 1
+
+        self.ess_selection.apply(payload, write)
 
     def toggle_ess_mode(self) -> dict[str, Any]:
-        current = self.victron.get_ess_mode()
-        new_external = not current["is_external"]
-        if self.victron.set_ess_mode(external=new_external):
+        with self._watchdog._lock:
+            current = self.victron.get_ess_mode()
+            if self.dry_run:
+                logger.warning("ESS changes are unavailable in DRY mode")
+                return current
+            # The legacy transition can partially apply before returning failure.
+            self._trim_mode_generation += 1
+            if not self.victron.set_ess_mode(external=not current["is_external"]):
+                return current
             new_mode = self.victron.get_ess_mode()
-            logger.info(f"ESS Mode changed to {new_mode['mode_name']}")
-            return new_mode
-        return current
+        logger.info(f"ESS Mode changed to {new_mode['mode_name']}")
+        return new_mode
 
     def _in_expensive_window(self) -> bool:
         """True while inside the TOU expensive window (if configured).
 
         Hours come from the GUI-editable localsettings entries
         (/Settings/InverterControl/TouExpensive*) so they can be changed
-        from the Venus Settings menu without SSH. Falls back to the
-        local_config/env values when the settings are unreadable.
+        from the Venus Settings menu without SSH. Config defaults bootstrap
+        these settings; unreadable settings block forced charging.
         Hour comes from the GX timezone setting (/Settings/System/TimeZone),
         so the window follows the user's wall clock even though the Venus
         system clock runs UTC.
         """
-        start, end = self._tou_hours()
+        snapshot = self.tou.read()
+        start, end = snapshot["start"], snapshot["end"]
+        # Unknown/stale settings never authorize forced grid charging.
+        if any(type(hour) is not int or not -1 <= hour <= 24 for hour in (start, end)):
+            return True
         if start < 0 or end < 0 or start == end:
             return False
-        hour = self.victron.get_local_hour()
+        if snapshot["timezone"] is None:
+            return True
+        hour = datetime.now(snapshot["timezone"]).hour
         if start < end:
             return start <= hour < end
         return hour >= start or hour < end  # wraps midnight
 
-    def _tou_hours(self) -> tuple[int, int]:
-        """TOU window hours from localsettings, refreshed at most once per
-        TOU_SETTING_TTL_SECONDS (subprocess D-Bus reads are not free on RPi)."""
-        now = time.time()
-        if self._tou_cache is None or now - self._tou_cache_time >= TOU_SETTING_TTL_SECONDS:
-            start = self.victron.get_tou_setting(TOU_START_SETTING)
-            end = self.victron.get_tou_setting(TOU_END_SETTING)
-            self._tou_cache = (
-                _config.TOU_EXPENSIVE_START_HOUR if start is None else start,
-                _config.TOU_EXPENSIVE_END_HOUR if end is None else end,
-            )
-            self._tou_cache_time = now
-        return self._tou_cache
+    def _read_tou_settings(self) -> dict:
+        """Read localsettings on the dedicated worker, including timezone edits."""
+        start = self.victron.get_tou_setting(TOU_START_SETTING)
+        end = self.victron.get_tou_setting(TOU_END_SETTING)
+        return {
+            "start": start,
+            "end": end,
+            "timezone": self.victron.get_configured_timezone(),
+        }
 
-    def _handle_pre_charge_webhook(self, payload: dict) -> bool:
-        """Handle pre-charge webhook from solar-forecast-langgraph.
+    def _handle_pre_charge_webhook(self, payload: dict) -> dict:
+        """Persist one decision before scheduling the existing one-cycle intent."""
 
-        Sets internal flag to trigger pre-charge on next control cycle.
-        The charge_battery strategy in logic.py will handle the actual
-        setpoint calculation (forces ~2200W charging).
-        """
-        try:
-            from inverter_control.mqtt_bridge import (  # pylint: disable=import-outside-toplevel
-                get_mqtt_bridge,
-            )
+        def accept():
+            with self._watchdog._lock:
+                self._pre_charge_expires_at = payload["expires_at"]
+                self._pre_charge_requested = True
+                self._pre_charge_horizon_hours = payload.get("horizon_hours", 24)
+                self._trim_mode_generation += 1
 
-            forecast_wh = payload.get("forecast_energy_wh", 0)
-            threshold_wh = payload.get("threshold_wh", 0)
-            horizon_hours = payload.get("horizon_hours", 24)
-            day_scope = (
-                payload.get("day") == "today"
-                or payload.get("horizon") in ("next_day", "today")
-                or int(horizon_hours or 0) >= 24
-            )
-            logger.info(
-                f"Pre-charge webhook: forecast={forecast_wh:.0f}Wh "
-                f"threshold={threshold_wh:.0f}Wh horizon={horizon_hours}h"
-                f" day_scope={day_scope}"
-            )
+        outcome = self._precharge.handle(payload, self._in_expensive_window, accept)
+        if outcome["status"] in {"accepted", "suppressed"}:
+            from inverter_control.mqtt_bridge import get_mqtt_bridge
+
             bridge = get_mqtt_bridge()
-
-            day_stamp = datetime.now(UTC).strftime("%Y%m%d")
-            if self._in_expensive_window():
-                logger.info("Pre-charge webhook ignored: expensive grid window active")
-                if bridge:
-                    bridge.publish_notification(
-                        notification_id="precharge-suppressed-" + day_stamp,
-                        level="info",
-                        title="Pre-charge skipped",
-                        body=(
-                            "Expensive grid window "
-                            f"({_config.TOU_EXPENSIVE_START_HOUR}:00"
-                            f"-{_config.TOU_EXPENSIVE_END_HOUR}:00)"
-                        ),
-                        source="inverter-control",
-                    )
-                return True
-
-            # Set pre-charge flag - this will be picked up in run_cycle
-            # by setting the HA boolean 'charge_battery' or by overriding
-            # the state.charge_battery flag directly
-            self._pre_charge_requested = True
-            self._pre_charge_horizon_hours = horizon_hours
-
-            # Notify dashboards (day-scoped id so one banner per calendar day)
             if bridge:
-                notification_id = "precharge-" + day_stamp
-                if day_scope:
-                    body = (
-                        f"Low solar forecast: {forecast_wh / 1000:.1f} kWh "
-                        f"< {threshold_wh / 1000:.1f} kWh for today"
-                    )
-                else:
-                    body = (
-                        f"Low solar forecast: {forecast_wh / 1000:.1f} kWh "
-                        f"< {threshold_wh / 1000:.1f} kWh in {horizon_hours}h"
-                    )
                 bridge.publish_notification(
-                    notification_id=notification_id,
+                    notification_id="precharge-" + outcome["request_id"],
                     level="info",
-                    title="Pre-charge triggered",
-                    body=body,
+                    title="Pre-charge " + outcome["status"],
+                    body=outcome["reason"],
                     source="solar-forecast",
                 )
-            return True
-        except Exception:
-            logger.exception("Error handling pre-charge webhook")
-            return False
+        return outcome
 
     def _handle_forecast_webhook(self, payload: dict) -> bool:
         """Store daily forecast summary from solar-forecast-langgraph.
@@ -440,29 +517,77 @@ class InverterController:
         solar outlook next to actual production figures.
         """
         try:
-            self._solar_forecast = {
-                k: payload[k]
-                for k in ("date", "today_kwh", "tomorrow_kwh", "generated_at", "site_id")
-                if k in payload
-            }
+            self._solar_forecast = validate_forecast(payload)
             logger.info(
                 f"Forecast stored: today={self._solar_forecast.get('today_kwh')}kWh "
                 f"tomorrow={self._solar_forecast.get('tomorrow_kwh')}kWh"
             )
             return True
-        except Exception:
-            logger.exception("Error handling forecast webhook")
+        except (TypeError, ValueError):
+            logger.warning("Invalid forecast summary rejected")
             return False
 
     def get_state(self) -> dict[str, Any]:
-        return self.state
+        return {**self.state, "ui_config": {**self.ui_config, **self.tariff.snapshot()}}
 
     def set_manual_setpoint(self, value: int) -> bool:
-        self.manual_setpoint = max(self.power_limit_min, min(self.power_limit_max, value))
+        if type(value) is not int:
+            raise TypeError("Setpoint must be an integer")
+        with self._watchdog._lock:
+            self.manual_setpoint = max(self.power_limit_min, min(self.power_limit_max, value))
+            self._trim_mode_generation += 1
         return True
+
+    def get_setpoint_override(self) -> dict:
+        return self._watchdog.get_setpoint_override()
+
+    def set_setpoint_override(self, value: int | None, request_id: str | None = None) -> dict:
+        status = self._watchdog.set_setpoint_override(value, request_id)
+        if status["last_error"] is None:
+            # Reset calculation history on the main thread's next cycle; MQTT
+            # callbacks must not mutate a calculator currently in use.
+            self.manual_setpoint = None
+        self._update_grid_loss_state()
+        return status
+
+    def start_auxiliary_readers(self) -> None:
+        """Start bounded-age auxiliary snapshots without blocking startup."""
+        for reader in (self.water, self.evcharger, self.telemetry, self.performance, self.tou):
+            if reader is not None:
+                reader.start()
+
+    def request_stop_auxiliary_readers(self) -> None:
+        for reader in (self.water, self.evcharger, self.telemetry, self.performance, self.tou):
+            if reader is not None:
+                reader.request_stop()
+
+    def stop_auxiliary_readers(self, timeout: float = 1.0) -> bool:
+        deadline = time.monotonic() + max(0.0, timeout)
+        self.request_stop_auxiliary_readers()
+        stopped = True
+        for reader in (self.water, self.evcharger, self.telemetry, self.performance, self.tou):
+            if reader is not None:
+                stopped = reader.stop(max(0.0, deadline - time.monotonic())) and stopped
+        return stopped
 
     def calculate_setpoint(self, sys_data: dict[str, Any]) -> tuple[int, str]:
         """Orchestrate state collection and delegate calculation to logic.py"""
+        self._trim_decision = None
+        self._trim_context = None
+        self._calculated_charge_source = None
+        if (
+            sys_data.get("_grid_backup")
+            and sys_data.get("_grid_measurement_time") == self._last_backup_measurement
+        ):
+            self._reset_submeter_trim("backup_source")
+            # HA can report more slowly than the control loop. Refresh the
+            # accepted output, but apply feedback only once per source sample.
+            self._calculated_charge_source = self._last_backup_charge_source
+            if self._calculated_charge_source is not None and self._in_expensive_window():
+                return min(0, self.previous_setpoint), "[SUBMETER HOLD] [CHG:TOU] "
+            return self.previous_setpoint, "[SUBMETER HOLD] "
+        if sys_data.get("_grid_backup"):
+            sys_data = self._ramp_backup_grid(sys_data)
         # Prepare SystemState snapshot
         mppt_data = self.victron.get_mppt_data()
         mppt_total = sum(m["w"] for m in mppt_data.values())
@@ -476,28 +601,21 @@ class InverterController:
         # Grid smoothing with Home total (Vue via D-Bus)
         # derived_gt = home_total - pv_total (negative = export, positive = import)
         # Blend with instantaneous CT meter for stable control
-        home_total = 0.0
-        derived_gt = None
-        if ENABLE_GRID_SMOOTHING_WITH_HOME:
-            home_total = self.ha.get_vue_sensor("total", 0)
-            if home_total > 0:
-                pv_total = mppt_total + pv_inverter_total
-                derived_gt = home_total - pv_total
-                # Feed the raw value to the background filter; the state gets
-                # one coherent smoothed snapshot (None until first tick).
-                if self.derived_grid_filter is not None:
-                    self._raw_derived_gt = derived_gt
-                    derived_gt = self.derived_grid_filter.value()
+        home_total, derived_gt = self._grid_smoothing_inputs(
+            sys_data, mppt_total, pv_inverter_total
+        )
 
         # Handle pre-charge request from solar forecast webhook
-        charge_battery = self.get_boolean("charge_battery")
-        if self._pre_charge_requested:
-            self._pre_charge_requested = False  # One-shot
-            if self._in_expensive_window():
-                logger.info("Pre-charge suppressed: expensive grid window active")
-            else:
-                charge_battery = True
-                logger.info("Pre-charge triggered by solar forecast")
+        charge_mode = self.get_control_flag("charge_battery")
+        charge_battery = self._consume_precharge_request(charge_mode)
+        # One snapshot per cycle: a window boundary between two reads would
+        # otherwise make the strategy flag and the write guard disagree.
+        in_expensive_window = self._in_expensive_window()
+        charge_battery_blocked = charge_battery and in_expensive_window
+        if charge_battery and not in_expensive_window:
+            self._calculated_charge_source = "mode" if charge_mode else "forecast"
+        elif in_expensive_window:
+            self._calculated_charge_source = self._last_setpoint_charge_source
 
         # HA-heavy SystemState snapshot
         state = SystemState(
@@ -511,15 +629,16 @@ class InverterController:
             mppt_total=mppt_total,
             pv_inverter_total=pv_inverter_total,
             pv_total=mppt_total + pv_inverter_total,
-            ev_power=(self.evcharger.read()["ev_power"] or 0) if self.evcharger else 0,
+            ev_power=self._read_ev_site_power(),
             garage_power=self.ha.get_vue_sensor("garage", 0),
             home_total=home_total,
-            only_charging=self.get_boolean("only_charging"),
-            no_feed=self.get_boolean("no_feed"),
-            house_support=self.get_boolean("house_support"),
+            only_charging=self.get_control_flag("only_charging"),
+            no_feed=self.get_control_flag("no_feed"),
+            house_support=self.get_control_flag("house_support"),
             charge_battery=charge_battery,
-            do_not_supply_charger=self.get_boolean("do_not_supply_charger"),
-            limit_to_ev=self.get_boolean("set_limit_to_ev_charger"),
+            charge_battery_blocked=charge_battery_blocked,
+            do_not_supply_charger=self.get_control_flag("do_not_supply_charger"),
+            limit_to_ev=self.get_control_flag("set_limit_to_ev_charger"),
             previous_setpoint=self.previous_setpoint,
             filtered_gt=self.filtered_gt,
             prefiltered_gt=(self.grid_filter.value() if self.grid_filter else None),
@@ -533,32 +652,391 @@ class InverterController:
         # lives in the GridFilter thread when it is running.
         self.filtered_gt = result.filtered_gt
 
-        return result.setpoint, result.flags
+        return self._apply_submeter_trim(sys_data, charge_battery, result)
+
+    def _ramp_backup_grid(self, sys_data: dict[str, Any]) -> dict[str, Any]:
+        """Feed the loop a slowly moving fallback sample, never the raw cloud value.
+
+        The displayed grid power keeps the measurement; only the control input
+        ramps, so a source that updates in multi-second steps cannot steer the
+        fast loop back and forth.
+        """
+        gt = sys_data.get("gt")
+        limit = GRID_BACKUP_MAX_STEP
+        if type(gt) not in (int, float) or type(limit) not in (int, float) or limit <= 0:
+            return sys_data
+        now = time.monotonic()
+        last = self._backup_ramp
+        if last is None:
+            self._backup_ramp = (gt, now)
+            return sys_data
+        previous, at = last
+        # A long gap on the primary meter widens the step, so returning to the
+        # backup starts from its current reading instead of an old one.
+        step = limit * max(0.0, now - at)
+        clamped = abs(gt - previous) > step
+        if clamped:
+            gt = previous + (step if gt > previous else -step)
+        self._backup_ramp = (gt, now)
+        return {**sys_data, "gt": gt} if clamped else sys_data
+
+    def _grid_smoothing_inputs(self, sys_data, mppt_total, pv_inverter_total):
+        """Read the optional house total and its coherent derived-grid snapshot."""
+        home_total = 0.0
+        derived_gt = None
+        if ENABLE_GRID_SMOOTHING_WITH_HOME and not sys_data.get("_grid_backup"):
+            home_total = self.ha.get_vue_sensor("total", 0)
+            if home_total > 0:
+                pv_total = mppt_total + pv_inverter_total
+                derived_gt = home_total - pv_total
+                # Feed the raw value to the background filter; the state gets
+                # one coherent smoothed snapshot (None until first tick).
+                if self.derived_grid_filter is not None:
+                    self._raw_derived_gt = derived_gt
+                    derived_gt = self.derived_grid_filter.value()
+
+        return home_total, derived_gt
+
+    def _consume_precharge_request(self, charge_battery: bool) -> bool:
+        """Consume one queued pre-charge request under the watchdog lock."""
+        with self._watchdog._lock:
+            pre_charge_requested = self._pre_charge_requested
+            self._pre_charge_requested = False  # One-shot
+        if pre_charge_requested:
+            if time.time() >= self._pre_charge_expires_at:
+                logger.info("Pre-charge suppressed: queued request expired")
+            elif self._in_expensive_window():
+                logger.info("Pre-charge suppressed: expensive grid window active")
+            else:
+                charge_battery = True
+                logger.info("Pre-charge triggered by solar forecast")
+
+        return charge_battery
+
+    def _apply_submeter_trim(self, sys_data, charge_battery, result) -> tuple[int, str]:
+        """Apply the optional trim only after the fast calculator has chosen to hold."""
+        if not self.submeter_trim.enabled:
+            return result.setpoint, result.flags
+        if self._trim_history_mode_generation != self._trim_mode_generation:
+            self._reset_submeter_trim("mode_changed")
+            self._trim_history_mode_generation = self._trim_mode_generation
+        trim_mode_generation = self._trim_mode_generation
+        reason = self._trim_block_reason(sys_data, charge_battery=charge_battery)
+        if not reason and (
+            result.setpoint != self.previous_setpoint
+            or not _config.GRID_ZERO_DEADBAND_LOW
+            < result.filtered_gt
+            < _config.GRID_ZERO_DEADBAND_HIGH
+            or "[B:" in result.flags
+            or "[D:" in result.flags
+        ):
+            reason = "fast_control_active"
+        # Apply only after the ordinary calculator has decided to hold. This
+        # leaves D suppression intact and avoids the 0.9 integer convergence
+        # swallowing a small accepted-command correction.
+        decision = self.submeter_trim.propose(
+            now=time.monotonic(),
+            wall_time=time.time(),
+            previous_setpoint=self.previous_setpoint,
+            base_setpoint=result.setpoint,
+            sample=sys_data.get("_grid_backup_status"),
+            eligible=not reason,
+            reason=reason,
+            raw_grid=sys_data["gt"],
+            filtered_grid=result.filtered_gt,
+            min_setpoint=self.power_limit_min,
+            max_setpoint=self.power_limit_max,
+            source_key=self._trim_source_key(sys_data),
+        )
+        self._trim_decision = decision
+        self._trim_context = self._submeter_trim_context(sys_data)[:2] + (trim_mode_generation,)
+        if (
+            abs(decision.setpoint - self.previous_setpoint) > self.calculator.delta_limit
+            and decision.delta
+        ):
+            self._reset_submeter_trim("delta_limit")
+            return result.setpoint, result.flags
+        if decision.delta and not self._trim_stays_in_primary_hold(decision.delta):
+            self._reset_submeter_trim("primary_deadband_limit")
+            return result.setpoint, result.flags
+        flags = result.flags
+        if decision.delta:
+            flags += f"[TRIM:{decision.delta:+d}] "
+        return decision.setpoint, flags
+
+    def _notify_ess_restored(self, now: float, get_mqtt_bridge) -> None:
+        """Publish a single recovery notification for an active ESS warning."""
+        if self._ess_notification_active:
+            bridge = get_mqtt_bridge()
+            if bridge:
+                bridge.publish_notification(
+                    notification_id="ess-not-external",
+                    level="info",
+                    title="ESS External control restored",
+                    body="Grid setpoint writes are honored again.",
+                )
+            logger.info(
+                "ESS back in External control after %.0f min",
+                (now - (self._ess_not_external_since or now)) / 60.0,
+            )
+
+    def _reset_grid_measurements(self) -> None:
+        """Clear both measurement histories in their established order."""
+        self.filtered_gt = None
+        self._raw_derived_gt = None
+        self.calculator.reset_measurement_history()
+        for grid_filter in (self.grid_filter, self.derived_grid_filter):
+            if grid_filter is not None:
+                grid_filter.reset()
+
+    def _write_cycle_setpoint(
+        self, setpoint, generation, sys_data, flags, current_grid, cycle_started, *, automatic=True
+    ):
+        """Revalidate and write while preserving the watchdog lock and accepted baseline."""
+        charge_source = self._calculated_charge_source if automatic else None
+
+        def accept_control_setpoint():
+            # Commit the applied baseline while the hardware-write lock
+            # is held, before another thread can accept a manual override.
+            if self._trim_decision is not None:
+                self.submeter_trim.commit(
+                    self._trim_decision, now=time.monotonic(), wall_time=time.time()
+                )
+            self.previous_setpoint = setpoint
+            self._last_setpoint_charge_source = (
+                self._calculated_charge_source if automatic else None
+            )
+            self._last_backup_measurement = (
+                sys_data.get("_grid_measurement_time") if sys_data.get("_grid_backup") else None
+            )
+            # Reapply charge suppression when holding this report, including
+            # with a positive configured minimum. A fresh report uses the
+            # accepted setpoint's provenance instead.
+            self._last_backup_charge_source = (
+                charge_source if self._last_backup_measurement is not None else None
+            )
+
+        with self._watchdog._lock:
+            if not self._trim_write_ready(current_grid):
+                self._reset_submeter_trim("changed_before_write")
+                self.metrics.record_cycle(cycle_started, self.loop_interval)
+                return None
+            setpoint = self._clamp_write_setpoint(setpoint)
+            if automatic:
+                setpoint, flags = self._revalidate_automatic_setpoint(setpoint, flags)
+            if self.dry_run:
+                flags = f"{C.MAGENTA}[DRY]{C.RESET}" + flags
+            write_ok = self._write_setpoint_locked(setpoint, generation, accept_control_setpoint)
+        return setpoint, flags, write_ok
+
+    def _clamp_write_setpoint(self, setpoint):
+        """Bound the setpoint under the limits setter's lock before writing."""
+        bounded_setpoint = max(self.power_limit_min, min(self.power_limit_max, setpoint))
+        if bounded_setpoint != setpoint:
+            self._reset_submeter_trim("power_limits_changed")
+            return bounded_setpoint
+        return setpoint
+
+    def _revalidate_automatic_setpoint(self, setpoint, flags):
+        """Re-read EV and mode state under the flag/write lock before writing."""
+        # A measurement or any governing mode may change after calculation.
+        safe_setpoint, safety_flags = guard_unknown_ev_power(
+            setpoint,
+            self.get_control_flag("do_not_supply_charger"),
+            self._read_ev_site_power(),
+            self.power_limit_max,
+            only_charging=self.get_control_flag("only_charging"),
+            no_feed=self.get_control_flag("no_feed"),
+        )
+        if safe_setpoint != setpoint:
+            self._reset_submeter_trim("ev_site_power_unknown")
+            setpoint = safe_setpoint
+        # Replace calculation-time availability diagnostics with the
+        # write-time state, including recovery or a mode being disabled.
+        for diagnostic in (
+            "[NoEV:site-unknown]",
+            "[NoEV:limits-conflict]",
+            "[NoEV:exclusion-unavailable]",
+        ):
+            flags = flags.replace(diagnostic + " ", "").replace(diagnostic, "")
+        flags += safety_flags
+        return self._guard_forced_charge(setpoint, flags)
+
+    def _write_setpoint_locked(self, setpoint, generation, on_accept):
+        """Write one setpoint while the caller holds the watchdog lock."""
+        if self.dry_run:
+            return self._watchdog.write_control_setpoint(
+                setpoint, generation, dry_run=True, on_accept=on_accept
+            )
+        write_started = time.perf_counter()
+        write_ok = self._watchdog.write_control_setpoint(setpoint, generation, on_accept=on_accept)
+        self.metrics.record_write((time.perf_counter() - write_started) * 1000.0, write_ok)
+        return write_ok
+
+    def _guard_forced_charge(self, setpoint: int, flags: str) -> tuple[int, str]:
+        """Check the current mode and tariff under the hardware-write lock."""
+        charge_source = self._calculated_charge_source
+        if charge_source is None:
+            return setpoint, flags
+        if self._in_expensive_window():
+            self._reset_submeter_trim("tou_changed_before_write")
+            marker = "[CHG:TOU] "
+        elif charge_source == "mode" and not self.get_control_flag("charge_battery"):
+            self._reset_submeter_trim("charge_mode_disabled")
+            marker = "[CHG:OFF] "
+        else:
+            return setpoint, flags
+        self._calculated_charge_source = None
+        # Replace any existing forced-charge marker, including one already
+        # upgraded to [CHG:TOU] by the strategy, so the console shows it once.
+        for old_marker in ("[CHG:TOU] ", "[CHG:TOU]", "[CHG] ", "[CHG]"):
+            flags = flags.replace(old_marker, "")
+        flags += marker
+        if self.power_limit_min > 0:
+            flags += "[CHG:limits-conflict] "
+        return min(0, setpoint), flags
+
+    def _delay_no_feed(self) -> None:
+        """Apply the optional no-feed delay without interrupting the next safety cycle."""
+        try:
+            if self.get_control_flag("no_feed"):
+                time.sleep(NO_FEED_SLEEP_INTERVAL)
+        # Optional failure-path delay must never prevent the next safety cycle.
+        except Exception:  # nosec B110
+            pass  # Best effort - an optional delay must not stop the control loop
+
+    @staticmethod
+    def _trim_source_key(sys_data: dict[str, Any]) -> tuple:
+        return (
+            sys_data.get("_grid_source"),
+            sys_data.get("_grid_source_instance"),
+            sys_data.get("_grid_selection_generation"),
+        )
+
+    def _submeter_trim_context(self, sys_data: dict[str, Any]) -> tuple:
+        sample = sys_data.get("_grid_backup_status") or {}
+        return (
+            self._trim_source_key(sys_data),
+            tuple(
+                sample.get(key)
+                for key in ("service", "device_instance", "generation", "measurement_time")
+            ),
+            self._trim_mode_generation,
+        )
+
+    def _trim_block_reason(self, sys_data: dict[str, Any], *, charge_battery=False) -> str:
+        if (
+            sys_data.get("_grid_valid") is not True
+            or sys_data.get("_grid_primary_valid") is not True
+            or sys_data.get("_grid_backup") is not False
+        ):
+            return "primary_unavailable"
+        if not _config.GRID_BACKUP_SERVICE:
+            return "submeter_not_pinned"
+        if (
+            charge_battery
+            or self._pre_charge_requested
+            or any(self.get_control_flag(key) for key in CONTROL_FLAG_KEYS)
+        ):
+            return "operating_mode"
+        if self.manual_setpoint is not None or self.get_setpoint_override()["value"] is not None:
+            return "manual_control"
+        if self._watchdog.is_triggered():
+            return "watchdog"
+        # The optional smoothing flag alone does not activate derived feedback:
+        # an installation may have no configured/discovered Vue total sensor.
+        # Presence is deliberately conservative, including zero/unknown values,
+        # and this same gate is checked again immediately before a trim write.
+        if _config.CREEP_RATE != 0 or (
+            ENABLE_GRID_SMOOTHING_WITH_HOME and "total" in self.ha.get_all_vue_sensors()
+        ):
+            return "incompatible_feedback"
+        if self.victron.get_ess_mode().get("is_external") is not True:
+            return "ess_not_external"
+        return ""
+
+    def _reset_submeter_trim(self, reason: str) -> None:
+        self.submeter_trim.reset(reason)
+        self._trim_decision = None
+        self._trim_context = None
+
+    def _trim_stays_in_primary_hold(self, delta: int) -> bool:
+        # Avoid deliberately crossing the fast controller's hold boundary and
+        # creating a slow correction/fast undo cycle between the two meters.
+        return self.filtered_gt is not None and (
+            _config.GRID_ZERO_DEADBAND_LOW
+            < self.filtered_gt + delta
+            < _config.GRID_ZERO_DEADBAND_HIGH
+        )
+
+    def _trim_write_ready(self, current_grid: dict[str, Any]) -> bool:
+        decision = self._trim_decision
+        if decision is None or not decision.delta:
+            return True
+        if self._trim_context != self._submeter_trim_context(current_grid):
+            return False
+        if self._trim_block_reason(current_grid):
+            return False
+        if abs(decision.setpoint - self.previous_setpoint) > self.calculator.delta_limit:
+            return False
+        if not self._trim_stays_in_primary_hold(decision.delta):
+            return False
+        sample = current_grid.get("_grid_backup_status") or {}
+        # Revalidate the proposal against fresh availability/age and the raw
+        # grid just before writing. A sample/source edge requires a new cycle.
+        refreshed = self.submeter_trim.propose(
+            now=time.monotonic(),
+            wall_time=time.time(),
+            previous_setpoint=self.previous_setpoint,
+            base_setpoint=self.previous_setpoint,
+            sample=sample,
+            eligible=True,
+            reason="",
+            raw_grid=current_grid.get("gt"),
+            filtered_grid=self.filtered_gt,
+            min_setpoint=self.power_limit_min,
+            max_setpoint=self.power_limit_max,
+            source_key=self._trim_source_key(current_grid),
+        )
+        return refreshed == decision
 
     def handle_minimize_charging(self, sys_data: dict[str, Any]):
         try:
             if self.delay > 0:
                 self.delay -= 1
                 return
-            if not self.get_boolean("minimize_charging"):
+            if not self.get_control_flag("minimize_charging"):
                 return
             inverter_state, _ = self.victron.get_inverter_state()
             if inverter_state == 0:
                 return
             net_usage = self.ha.get_sensor("net_usage", 0)
-            bp = sys_data.get("bp", 0)
+            bp = sys_data.get("bp")
+            if bp is None:
+                return
             if 0 < net_usage < 200 and bp > 750:
-                changed = self.ha.control_dump_loads(turn_on=True)
-                if changed > 0:
+                queued = self._request_dump_loads(turn_on=True)
+                if queued > 0:
                     self.delay = 6
-                    print(f" [MC+{changed}] ", end="")
+                    print(f" [MC+queued:{queued}] ", end="")
             elif bp < -650 or net_usage > 650:
-                changed = self.ha.control_dump_loads(turn_on=False)
-                if changed > 0:
+                queued = self._request_dump_loads(turn_on=False)
+                if queued > 0:
                     self.delay = 6
-                    print(f" [MC-{changed}] ", end="")
+                    print(f" [MC-queued:{queued}] ", end="")
         except Exception as e:
             logger.warning(f"minimize_charging error: {e}")
+
+    def _cancel_dump_loads(self) -> None:
+        if ENABLE_HA:
+            self.ha.cancel_dump_loads()
+
+    def _request_dump_loads(self, *, turn_on: bool) -> int:
+        # Share flag cancellation's lock so a late enqueue cannot undo it.
+        with self._watchdog._lock:
+            if not ENABLE_HA or not self.get_control_flag("minimize_charging"):
+                return 0
+            return self.ha.request_dump_loads(turn_on=turn_on)
 
     def _get_cached_batteries(self) -> list:
         now = time.time()
@@ -573,6 +1051,11 @@ class InverterController:
             self._cached_mppt_chargers = self.victron.get_mppt_chargers()
             self._last_chargers_time = now
         return self._cached_mppt_chargers
+
+    def _read_ev_site_power(self) -> float | None:
+        if self.evcharger is None:
+            return None
+        return valid_ev_site_power(self.evcharger.read().get("ev_power"))
 
     def _get_ev_state(self) -> dict[str, Any]:
         if not ENABLE_EV:
@@ -595,20 +1078,19 @@ class InverterController:
             return {"water_level": None, "water_valve": None, "pump_switch": None}
         return self.water.read()
 
-    def _get_ha_state(self) -> dict[str, Any]:
+    def _get_ha_status(self) -> dict[str, Any]:
         return {
-            "booleans": self._internal_booleans,
             "ha_connected": self.ha.connected if ENABLE_HA else False,
             "ha_uptime": self.ha.uptime if ENABLE_HA else 0,
         }
 
-    def get_boolean(self, key: str) -> bool:
+    def get_control_flag(self, key: str) -> bool:
         """In-process control flags. Never reads Home Assistant for these keys."""
-        return bool(self._internal_booleans.get(key, False))
+        return bool(self._control_flags.get(key, False))
 
     def _load_control_flags(self) -> None:
         """Cold-start all flags False. Register Settings (default 0). No HA/Settings restore."""
-        self._internal_booleans = dict.fromkeys(CONTROL_FLAG_KEYS, False)
+        self._control_flags = dict.fromkeys(CONTROL_FLAG_KEYS, False)
         try:
             self.victron.ensure_control_flag_settings(dict.fromkeys(CONTROL_FLAG_KEYS, 0))
         except Exception:
@@ -621,12 +1103,18 @@ class InverterController:
             except Exception:
                 logger.exception("Failed to reset control flag %s", key)
 
-    def set_boolean(self, key: str, value: bool) -> None:
-        if key not in self._internal_booleans:
+    def set_control_flag(self, key: str, value: bool) -> None:
+        if key not in self._control_flags:
             logger.warning("Unknown control flag %s", key)
             return
         value = bool(value)
-        self._internal_booleans[key] = value
+        # Serialize flag changes with the final trim gate and physical write.
+        with self._watchdog._lock:
+            if self._control_flags[key] != value:
+                self._trim_mode_generation += 1
+            self._control_flags[key] = value
+            if key == "minimize_charging" and not value:
+                self._cancel_dump_loads()
         try:
             if getattr(self.victron, "_test_mode", False):
                 pass  # ponytail: skip Settings write in test mode
@@ -641,7 +1129,15 @@ class InverterController:
             if bridge:
                 bridge.publish_state(self.get_state_for_mqtt())
         except Exception:
-            logger.exception("Failed to publish inverter/state after set_boolean")
+            logger.exception("Failed to publish inverter/state after set_control_flag")
+
+    def get_boolean(self, key: str) -> bool:
+        """Compatibility alias for callers of the original control API."""
+        return self.get_control_flag(key)
+
+    def set_boolean(self, key: str, value: bool) -> None:
+        """Compatibility alias; the flag is owned by this daemon, never HA."""
+        self.set_control_flag(key, value)
 
     def _get_daily_stats(self) -> dict[str, Any]:
         # All daily stats now from D-Bus (no HA dependency)
@@ -657,7 +1153,8 @@ class InverterController:
         return {
             "produced_today": produced_today,
             "produced_yesterday": produced_yesterday,
-            "grid_kwh": 0.0,  # No D-Bus equivalent yet
+            "grid_kwh": None,  # Legacy field: directional energy has its own coverage contract
+            "grid_energy": self.victron.get_grid_daily_energy(),
             "battery_in": battery_in,
             "battery_out": battery_out,
             "battery_in_yesterday": battery_in_yesterday,
@@ -669,27 +1166,60 @@ class InverterController:
             "mppt_yesterday": mppt_yesterday,
         }
 
-    def update_state(self, sys_data: dict[str, Any], setpoint: int):
-        # mppt/pv inverter data was already read this cycle in calculate_setpoint
-        self._cached_battery_socs = self.victron.get_battery_chain_socs()
-        _, self._cached_inv_state = self.victron.get_inverter_state()
+    def _read_display_telemetry(self) -> dict:
+        """All display-only I/O runs on the snapshot worker, never the control loop."""
+        self.victron.persist_grid_energy()
+        return {
+            "battery_socs": self.victron.get_battery_chain_socs(),
+            "inv_state": self.victron.get_inverter_state()[1],
+            "batteries": self._get_cached_batteries(),
+            "mppt_chargers": self._get_cached_mppt_chargers(),
+            "loads": self.victron.get_acload_powers() if ENABLE_ACLOADS else {},
+            "ess_mode": self.victron.get_ess_mode(),
+            "daily_stats": self._get_daily_stats(),
+        }
 
-        # Inject cached data into sys_data for console UI use
+    def _read_performance(self) -> dict:
+        """Procfs, percentile sorting and exporter locks stay off the control loop."""
+        for diagnostic in self.victron.drain_write_diagnostics():
+            if diagnostic["event"] == "control_stage_slow":
+                logger.warning(
+                    "Control cycle stage %s slow: %.0fms",
+                    diagnostic["stage"],
+                    diagnostic["seconds"] * 1000.0,
+                )
+            else:
+                logger.log(
+                    EVENT_LEVELS[diagnostic["event"]], "Hardware write diagnostic: %s", diagnostic
+                )
+        for timing in self.victron.drain_write_timings():
+            logger.warning("Native D-Bus write timing: %s", timing)
+        self.metrics.sample_process()
+        perf = self.metrics.snapshot()
+        perf["signals_healthy"] = bool(self.victron.is_signals_healthy())
+        perf["dbus_subprocess_calls"] = int(getattr(self.victron, "subprocess_calls", 0))
+        perf["sampled_at_unix"] = time.time()
+        prom_metrics_publish(perf)
+        return {"perf": perf}
+
+    def update_state(self, sys_data: dict[str, Any], setpoint: int):
+        display = self.telemetry.read()
+        self._cached_battery_socs = display["battery_socs"]
+        self._cached_inv_state = display["inv_state"]
         sys_data["mppt_data"] = self._cached_mppt_data
         sys_data["pv_inverter_powers"] = self._cached_pv_powers
         sys_data["battery_socs"] = self._cached_battery_socs
-
-        # ---- D-Bus / HA heavy getters (all telemetry-only; 2s sweep cadence) ----
-        batteries = self._get_cached_batteries()
-        mppt_chargers = self._get_cached_mppt_chargers()
+        batteries = display["batteries"]
+        mppt_chargers = display["mppt_chargers"]
         ev_state = self._get_ev_state()
         water_state = self._get_water_state()
-        ha_state = self._get_ha_state()
-        loads = self.victron.get_acload_powers() if ENABLE_ACLOADS else {}
-        ess_mode = self.victron.get_ess_mode()
-        daily_stats = self._get_daily_stats()
+        ha_status = self._get_ha_status()
+        loads = display["loads"]
+        ess_mode = display["ess_mode"]
+        daily_stats = display["daily_stats"]
 
-        mppt_total = sum(m["w"] for m in self._cached_mppt_data.values())
+        mppt_individual = [m["w"] for m in self._cached_mppt_data.values()]
+        mppt_total = sum(mppt_individual)
         pv_total = sum(self._cached_pv_powers)
 
         # Full state for web UI
@@ -697,6 +1227,7 @@ class InverterController:
             "grid_control_valid": sys_data.get("_grid_valid") is True,
             "grid_control_reason": sys_data.get("_grid_invalid_reason"),
             **sys_data,
+            **self._grid_status_fields(sys_data),
             "setpoint": setpoint,
             "filtered_gt": self.filtered_gt,
             "dry_run": self.dry_run,
@@ -704,7 +1235,7 @@ class InverterController:
             "pv_inverter_total": pv_total,
             "solar_total": mppt_total + pv_total,
             "mppt_data": self._cached_mppt_data,
-            "mppt_individual": [m["w"] for m in self._cached_mppt_data.values()],
+            "mppt_individual": mppt_individual,
             "pv_inverter_individual": self._cached_pv_powers,
             "inverter_state": self._cached_inv_state,
             "battery_socs": self._cached_battery_socs,
@@ -712,12 +1243,13 @@ class InverterController:
             "mppt_chargers": mppt_chargers,
             **ev_state,
             **water_state,
-            **ha_state,
+            **ha_status,
+            "booleans": self._control_flags,
             "loads": loads,
             "ess_mode": ess_mode,
-            "battery_power": sys_data.get("bp", 0),
-            "battery_voltage": sys_data.get("bv", 0),
-            "battery_current": sys_data.get("bc", 0),
+            "battery_power": sys_data.get("bp"),
+            "battery_voltage": sys_data.get("bv"),
+            "battery_current": sys_data.get("bc"),
             "battery_soc": self.victron.get_battery_soc_local(sys_data),
             "daily_stats": daily_stats,
             "solar_forecast": self._solar_forecast,
@@ -725,22 +1257,16 @@ class InverterController:
             "loop_interval": self.loop_interval,
             "version": VERSION,
             "uptime": int(time.time() - self._start_time),
-            "ui_config": self.ui_config,
+            "ui_config": {**self.ui_config, **self.tariff.snapshot()},
             "dvcc_limits": self.dvcc_limits if self.dvcc_limits else None,
         }
         self._update_grid_loss_state()
-        # Perf snapshot into state at most every 5s (percentile sort is cheap
-        # but pointless at 3 Hz)
-        now = time.time()
-        if now - self._last_perf_snapshot >= 5.0:
-            self.metrics.sample_process()
-            perf = self.metrics.snapshot()
-            # Signal-path truth + dbus-send spawn counter (storm canary)
-            perf["signals_healthy"] = bool(self.victron.is_signals_healthy())
-            perf["dbus_subprocess_calls"] = int(getattr(self.victron, "subprocess_calls", 0))
-            self.state["perf"] = perf
-            prom_metrics_publish(perf)
-            self._last_perf_snapshot = now
+        performance = self.performance.read()
+        sampled_at = performance.get("perf", {}).get("sampled_at_unix")
+        if sampled_at is not None and sampled_at != self._last_perf_snapshot:
+            # Refresh diagnostics in UI/MQTT state only for a newly sampled result.
+            self.state.update(performance)
+            self._last_perf_snapshot = sampled_at
         self._check_ess_external()
 
     def _check_ess_external(self) -> None:
@@ -764,20 +1290,12 @@ class InverterController:
         ess = self.state.get("ess_mode") or {}
         now = time.time()
 
+        if "is_external" not in ess:
+            self._clear_ess_warning()
+            return
+
         if ess.get("is_external"):
-            if self._ess_notification_active:
-                bridge = get_mqtt_bridge()
-                if bridge:
-                    bridge.publish_notification(
-                        notification_id="ess-not-external",
-                        level="info",
-                        title="ESS External control restored",
-                        body="Grid setpoint writes are honored again.",
-                    )
-                logger.info(
-                    "ESS back in External control after %.0f min",
-                    (now - (self._ess_not_external_since or now)) / 60.0,
-                )
+            self._notify_ess_restored(now, get_mqtt_bridge)
             self._clear_ess_warning()
             return
 
@@ -830,8 +1348,17 @@ class InverterController:
         if MQTT_SLIM_STATE:
             for k in MQTT_SLIM_EXCLUDE_KEYS:
                 out.pop(k, None)
-        # Always publish current flags so MQTT/HA see set_boolean immediately
-        out["booleans"] = dict(self._internal_booleans)
+        # Current control intent must not wait for a new telemetry cycle.
+        with self._watchdog._lock:
+            out["booleans"] = dict(self._control_flags)
+            out["dry_run"] = self.dry_run
+            out["limits"] = {"min": self.power_limit_min, "max": self.power_limit_max}
+        out["ess_mode"] = self.ess_selection.observe(self.victron.get_ess_mode)
+        # Daemon-owned control intent is never stripped by the slim payload.
+        out["setpoint_override"] = self.get_setpoint_override()
+        out["submeter_trim"] = self.submeter_trim.status()
+        # Include presentation even before the first telemetry sweep.
+        out["ui_config"] = {**self.ui_config, **self.tariff.snapshot()}
         return out
 
     def _update_dvcc_limits(self) -> None:
@@ -848,9 +1375,27 @@ class InverterController:
         if self._cached_battery_cell_data is not None:
             self.dvcc_limits = self.dvcc_calculator.calculate(self._cached_battery_cell_data)
 
+    @staticmethod
+    def _grid_status_fields(sys_data: dict[str, Any]) -> dict[str, Any]:
+        """Map the current grid snapshot to public telemetry fields."""
+        return {
+            "grid_control_source": sys_data.get("_grid_source"),
+            "grid_control_power": sys_data.get("gt") if sys_data.get("_grid_valid") else None,
+            "grid_using_backup": sys_data.get("_grid_backup", False),
+            "grid_backup_available": sys_data.get("_grid_backup_available", False),
+            "grid_backup": sys_data.get("_grid_backup_status"),
+            "grid_primary_reason": sys_data.get("_grid_primary_reason"),
+            "grid_source_transitions": [
+                dict(event) for event in sys_data.get("_grid_source_transitions", [])
+            ],
+        }
+
     def _grid_ready_for_control(self, sys_data: dict[str, Any]) -> bool:
         """Gate control on a usable grid snapshot and orderly watchdog recovery."""
+        self.state.update(self._grid_status_fields(sys_data))
         if sys_data.get("_grid_valid") is not True:
+            self._cancel_dump_loads()
+            self._reset_submeter_trim("primary_invalid")
             self._watchdog.mark_dbus_invalid()
             # The same watchdog owns both outage and stalled-loop writes.
             # Check at control cadence so a short hold is not rounded to its
@@ -861,20 +1406,26 @@ class InverterController:
                     "Grid telemetry unavailable; control paused: %s",
                     sys_data.get("_grid_invalid_reason", "validity not provided"),
                 )
-                self.filtered_gt = None
-                self._raw_derived_gt = None
-                self.calculator.reset_measurement_history()
-                for grid_filter in (self.grid_filter, self.derived_grid_filter):
-                    if grid_filter is not None:
-                        grid_filter.reset()
+                self._reset_grid_measurements()
             self._grid_inputs_invalid = True
             self.state["grid_control_valid"] = False
             self.state["grid_control_reason"] = sys_data.get("_grid_invalid_reason")
             self._update_grid_loss_state()
             return False
         self._watchdog.mark_dbus_update()
+        selection = sys_data.get("_grid_selection_generation", 0)
+        if selection != self._control_grid_selection:
+            self._cancel_dump_loads()
+            self._reset_submeter_trim("source_changed")
+            self._control_grid_selection = selection
+            self._last_backup_measurement = None
+            self._reset_grid_measurements()
+            logger.info("Grid control source changed to %s", sys_data.get("_grid_source"))
+            return False  # Recalculate on the next cycle, including before-write switches.
         if self._watchdog.is_triggered():
+            self._cancel_dump_loads()
             # Its two-check recovery must finish (including an accepted restore)
+            self._reset_submeter_trim("watchdog")
             # before a fresh normal write can otherwise race with that restore.
             self.state["grid_control_valid"] = False
             self.state["grid_control_reason"] = "Waiting for watchdog recovery"
@@ -891,40 +1442,121 @@ class InverterController:
 
     def _update_grid_loss_state(self) -> None:
         """Expose outage progress even when regular telemetry rebuilds pause."""
+        # Keep the applied baseline synchronized with Start/Stop and normal
+        # writes; no snapshot from before a mode change may overwrite it later.
+        with self._watchdog._lock:
+            self._update_grid_loss_state_locked()
+
+    def _update_grid_loss_state_locked(self) -> None:
         status = self._watchdog.get_status()
         self.state.update(
             {key: value for key, value in status.items() if key.startswith("grid_loss_")}
         )
+        override = self.get_setpoint_override()
+        self.state["setpoint_override"] = override
+        if override["value"] is not None:
+            # A failed refresh keeps the last accepted manual value and its
+            # explicit error; automatic policies cannot substitute another one.
+            self.previous_setpoint = override["value"]
+            self.current_setpoint = override["value"]
+            self.state["setpoint"] = override["value"]
+            return
         if status["grid_loss_state"] == "holding":
             self.state["setpoint"] = self.previous_setpoint
-        if status["grid_loss_zero_applied"]:
+        if status["grid_loss_fallback_applied"]:
             # Only an accepted safety write changes the displayed/applied state.
-            self.previous_setpoint = 0
-            self.current_setpoint = 0
-            self.state["setpoint"] = 0
+            fallback = status["grid_loss_fallback_setpoint"]
+            self.previous_setpoint = fallback
+            self.current_setpoint = fallback
+            self.state["setpoint"] = fallback
+
+    def _record_cycle_stage(self, name: str, stage_started: float) -> float:
+        """Record one completed stage and start the next timing interval."""
+        now = time.perf_counter()
+        elapsed_ms = (now - stage_started) * 1000.0
+        self.metrics.record_stage(name, elapsed_ms)
+        # Surface an unexpectedly slow stage via metrics/logging. We do NOT
+        # abort the cycle on a signal: each native/CLI D-Bus call is already
+        # time-boxed by its own timeout, so a slow stage is a symptom to
+        # debug, not a hang to force-interrupt (the old SIGALRM approach
+        # corrupted cross-thread futures on the reconnect path, 2026-08-27).
+        if elapsed_ms > STAGE_SLOW_MS:
+            self._watchdog._record_diagnostic(
+                "control_stage_slow", stage=name, seconds=elapsed_ms / 1000.0
+            )
+        # Keep diagnostic overhead out of the next stage, but in the full cycle.
+        return time.perf_counter()
+
+    def _render_cycle_telemetry(self, sys_data, setpoint, previous_for_display, flags, _stage):
+        """Render the accepted cycle and refresh the throttled UI snapshot."""
+        # Inject cached data for console UI
+        sys_data["battery_socs"] = self._cached_battery_socs
+        sys_data["mppt_data"] = self._cached_mppt_data
+        sys_data["pv_inverter_powers"] = self._cached_pv_powers
+
+        filtered_display = self.filtered_gt if self.filtered_gt is not None else sys_data["gt"]
+        line = self.console.format_line(
+            sys_data, setpoint, previous_for_display, flags, filtered_display
+        )
+        self.last_console_line = line
+        broadcast_line(line)
+        _stage("console_render")
+
+        # Rebuild the full telemetry dict at most every UPDATE_STATE_INTERVAL
+        # (4 s), not every cycle. It feeds the web UI / MQTT (0.25 Hz is fresh
+        # enough for display-only values);
+        # the control decision already ran in calculate_setpoint above.
+        if time.monotonic() - self._last_update_state_time >= UPDATE_STATE_INTERVAL:
+            self.update_state(sys_data, setpoint)
+            self._last_update_state_time = time.monotonic()
+        _stage("update_state")
+
+    def _skip_changed_grid(self, current_grid, sys_data, cycle_started) -> bool:
+        """Reject a changed or unavailable sample before taking the write lock."""
+        if current_grid.get("_grid_selection_generation") != sys_data.get(
+            "_grid_selection_generation"
+        ) or current_grid.get("_grid_measurement_time") != sys_data.get("_grid_measurement_time"):
+            # Recalculate rather than writing across a source/sample edge.
+            self._reset_submeter_trim("source_changed_before_write")
+            self.metrics.record_cycle(cycle_started, self.loop_interval)
+            return True
+        if not self._grid_ready_for_control(current_grid):
+            self.metrics.record_cycle(cycle_started, self.loop_interval)
+            return True
+        return False
 
     def run_cycle(self) -> bool:
+        self.last_cycle_failed = False
         cycle_started = time.monotonic()
         stage_started = time.perf_counter()
 
         def _stage(name: str) -> None:
             """Record duration of the stage that just ended."""
             nonlocal stage_started
-            now = time.perf_counter()
-            elapsed_ms = (now - stage_started) * 1000.0
-            self.metrics.record_stage(name, elapsed_ms)
-            stage_started = now
-            # Surface an unexpectedly slow stage via metrics/logging. We do NOT
-            # abort the cycle on a signal: each native/CLI D-Bus call is already
-            # time-boxed by its own timeout, so a slow stage is a symptom to
-            # debug, not a hang to force-interrupt (the old SIGALRM approach
-            # corrupted cross-thread futures on the reconnect path, 2026-08-27).
-            if elapsed_ms > STAGE_SLOW_MS:
-                logger.warning("Control cycle stage %s slow: %.0fms", name, elapsed_ms)
+            stage_started = self._record_cycle_stage(name, stage_started)
 
         try:
             self.last_console_line = None
+            self._trim_decision = None
+            self._trim_context = None
+            generation = self._watchdog.control_generation()
+            if generation != self._control_history_generation:
+                self._reset_submeter_trim("control_generation")
+                self._reset_grid_measurements()
+                self._control_history_generation = generation
             sys_data = self.victron.get_system_data()
+            if self.get_setpoint_override()["value"] is not None:
+                self._cancel_dump_loads()
+                self._reset_submeter_trim("manual_control")
+                # Observe meter health for the later Stop transition, but the
+                # watchdog independently maintains the explicit manual value.
+                self._grid_ready_for_control(sys_data)
+                self._watchdog.check_grid_loss()
+                self._update_grid_loss_state()
+                self.state["grid_control_valid"] = False
+                self.state["grid_control_reason"] = "Manual setpoint override active"
+                self.metrics.record_cycle(cycle_started, self.loop_interval)
+                return True
             if not self._grid_ready_for_control(sys_data):
                 # Preserve pending manual/precharge requests and all control
                 # policy state while the established watchdog owns the output.
@@ -941,6 +1573,7 @@ class InverterController:
 
             pending_manual = self.manual_setpoint
             if pending_manual is not None:
+                self._reset_submeter_trim("manual_control")
                 setpoint = pending_manual
                 flags = "[MANUAL] "
             else:
@@ -950,19 +1583,30 @@ class InverterController:
             self.handle_minimize_charging(sys_data)
             _stage("minimize_charging")
 
-            if not self._grid_ready_for_control(self.victron.get_grid_status()):
+            current_grid = self.victron.get_grid_status()
+            if self._skip_changed_grid(current_grid, sys_data, cycle_started):
+                return True
+            previous_for_display = self.previous_setpoint
+
+            write_result = self._write_cycle_setpoint(
+                setpoint,
+                generation,
+                sys_data,
+                flags,
+                current_grid,
+                cycle_started,
+                automatic=pending_manual is None,
+            )
+            if write_result is None:
+                return True
+            setpoint, flags, write_ok = write_result
+            if not write_ok:
+                self._reset_submeter_trim("write_rejected")
+            if generation != self._watchdog.control_generation():
+                self._reset_submeter_trim("control_generation")
+                self._update_grid_loss_state()
                 self.metrics.record_cycle(cycle_started, self.loop_interval)
                 return True
-            write_ok = self.dry_run
-            if self.dry_run:
-                flags = f"{C.MAGENTA}[DRY]{C.RESET}" + flags
-            else:
-                write_started = time.perf_counter()
-                write_ok = self.victron.set_grid_setpoint(setpoint)
-                self.metrics.record_write((time.perf_counter() - write_started) * 1000.0, write_ok)
-                # Only an accepted write proves setpoint liveness.
-                if write_ok:
-                    self._watchdog.mark_setpoint_update()
 
             if write_ok and pending_manual is not None and self.manual_setpoint == pending_manual:
                 self.manual_setpoint = None
@@ -972,38 +1616,19 @@ class InverterController:
             # daemontools/multilog they pollute Loki as raw k63/k40/… noise.
             _stage("setpoint_write")
 
-            # Inject cached data for console UI
-            sys_data["battery_socs"] = self._cached_battery_socs
-            sys_data["mppt_data"] = self._cached_mppt_data
-            sys_data["pv_inverter_powers"] = self._cached_pv_powers
-
-            filtered_display = self.filtered_gt if self.filtered_gt is not None else sys_data["gt"]
-            line = self.console.format_line(
-                sys_data, setpoint, self.previous_setpoint, flags, filtered_display
-            )
-            self.last_console_line = line
-            broadcast_line(line)
-            _stage("console_render")
-
-            # Rebuild the full telemetry dict at most every UPDATE_STATE_INTERVAL,
-            # not every cycle. It feeds the web UI / MQTT (fresh enough at 2 Hz);
-            # the control decision already ran in calculate_setpoint above.
-            if time.monotonic() - self._last_update_state_time >= UPDATE_STATE_INTERVAL:
-                self.update_state(sys_data, setpoint)
-                self._last_update_state_time = time.monotonic()
-            if write_ok:
-                self.previous_setpoint = setpoint
-            _stage("update_state")
+            self._render_cycle_telemetry(sys_data, setpoint, previous_for_display, flags, _stage)
 
             self.metrics.record_cycle(cycle_started, self.loop_interval)
-            try:
-                if self.get_boolean("no_feed"):
-                    time.sleep(NO_FEED_SLEEP_INTERVAL)
-            except Exception:
-                pass  # Best effort - ignore HA lookup failures for this optional delay
+            self._delay_no_feed()
             return True
         except KeyboardInterrupt:
             return False
         except Exception as e:
-            log_exception(f"Error in control cycle: {e}")
+            self.last_cycle_failed = True
+            try:
+                self._reset_submeter_trim("cycle_error")
+                log_exception(f"Error in control cycle: {e}")
+            finally:
+                # Failed iterations must not disappear from latency/deadline stats.
+                self.metrics.record_cycle(cycle_started, self.loop_interval)
             return True

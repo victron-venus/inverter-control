@@ -6,7 +6,8 @@
   "validation_workflows": [
     "ci.yml",
     "codeql.yml",
-    "release-security.yml"
+    "release-security.yml",
+    "dependency-review.yml"
   ],
   "artifact_pattern": "release-assets*",
   "version_file": "version",
@@ -60,6 +61,35 @@
         "ecosystem": "pep440"
       }
     ],
-    "toolkit_revision": "5671b9a05817576a8ae6bd69cacfb3202c60ad0a"
+    "toolkit_revision": "5e413f80a4353d328b4529eae57992ac3987e2dd",
+    "required_build_receipts": [
+      "release-inputs-package.json",
+      "release-inputs-signature.json"
+    ]
+  },
+  "single_entry_ci": true,
+  "release_notes": "CHANGELOG.md",
+  "fuzzing": {
+    "toolkit_ref": "815827a27674ca813f66757fbdba2ac60e729e26"
+  },
+  "toolkit_revision": "5e413f80a4353d328b4529eae57992ac3987e2dd",
+  "change_scope": {
+    "documentation_paths": [
+      "ARCHITECTURE.md",
+      "GOVERNANCE.md",
+      "LOGIC.md",
+      "ROADMAP.md",
+      "TODO.md"
+    ],
+    "required_paths": [
+      "CHANGELOG.md",
+      "README.md",
+      "RELEASING.md",
+      "docs/release-notes-policy.md"
+    ],
+    "always_validate_workflows": [
+      "release-security.yml",
+      "codeql.yml"
+    ]
   }
 }
