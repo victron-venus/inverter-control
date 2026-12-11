@@ -70,7 +70,7 @@
   "single_entry_ci": true,
   "release_notes": "CHANGELOG.md",
   "fuzzing": {
-    "toolkit_ref": "a01780fd1e8988376ca657a8890b1b43e101d07f"
+    "toolkit_ref": "3807731e436820adb0ea705d3e5d741012d60046"
   },
   "toolkit_revision": "5e413f80a4353d328b4529eae57992ac3987e2dd",
   "change_scope": {
