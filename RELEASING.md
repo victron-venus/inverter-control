@@ -74,6 +74,22 @@ Explicit beta/RC requests still reject an occupied base; nightlies are unchanged
    qualification at the RC's source revision, retained evidence and every asset.
    Missing or expired evidence requires a new RC.
 
+A failed-only rerun (`gh run rerun --failed`) publishes from the previous attempt
+of the same run. Each artifact is collected from its newest attempt of that run,
+so the packages, receipts and successful jobs an earlier attempt produced can
+complete the current one. The run, source commit, version plan and repository
+are still verified, and an earlier attempt of another run or a later attempt of
+this one never qualifies. Re-run all jobs when a fresh build of every input is
+required.
+
+To verify a partial restart end to end, dispatch a disposable nightly, cancel the
+pipeline run as soon as its `candidate` job starts, then run `gh run rerun --failed`.
+The new attempt runs only that job: the `candidate` download log names
+`release-assets*-run-<run_id>-attempt-<earlier attempt>`, and the published
+`release-inputs-package.json` still records that attempt in `producer.run_attempt`.
+Delete the check release afterwards with
+`gh release delete <tag> --cleanup-tag --yes`.
+
 The release CLI has no force-publish, replace-tag or skip-checks option. A later
 policy edit cannot retroactively qualify an older RC. Build artifact retention is declared by
 each build adapter (currently 14 or 30 days across the fleet);
@@ -104,28 +120,6 @@ this is not an independently enforced two-person review policy. Administrative
 bypass allowed by the owner's GitHub environment policy is separate from the CLI
 and does not disable the publisher's provenance checks. Human acceptance
 and release-note quality remain maintainer responsibilities, not inferred CI results.
-
-<!-- BEGIN local release-note requirements -->
-
-### Required release notes
-
-The release source commit must update `CHANGELOG.md` under one `## [X.Y.Z]`
-base-version heading, with nonempty `### Upgrade` and `### Security` sections.
-Describe compatibility impact, upgrade/recovery steps and security changes;
-state explicitly when no special action or security change applies. Publication
-reads this file from the release's source commit, not the current working copy.
-
-Release section headings use ATX syntax (`#`, `##`, `###`), with up to three
-leading spaces. Each section ends at the next heading of the same or a higher
-level. Underlined Setext headings inside the selected version section are
-rejected; use ATX headings or put a blank line before a thematic `---` separator.
-Comments and code examples do not define release sections.
-
-`docs/release-notes-policy.md` is the local source for this requirements block.
-Use `scripts/regenerate_release.py` when updating shared release templates; its
-overlay retains these requirements and checks the reviewed runner action pin.
-
-<!-- END local release-note requirements -->
 
 ## Publication and deployment
 
