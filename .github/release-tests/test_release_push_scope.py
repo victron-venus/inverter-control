@@ -9,7 +9,7 @@ import hashlib
 import importlib.util
 import json
 import os
-import subprocess  # nosec: B404
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -86,7 +86,7 @@ class WorkflowShellTests(unittest.TestCase):
                 defaults={"run": {"shell": "bash -c true {0}"}}
             ),
             "step": lambda workflow: workflow["jobs"]["prepare"]["steps"][0].update(
-                shell="bash -c true {0}",  # nosec: B604
+                shell="bash -c true {0}"
             ),
         }
         for name, mutate in mutations.items():
@@ -189,7 +189,7 @@ class PrepareOutputTests(unittest.TestCase):
 
 class ClassifierTests(unittest.TestCase):
     def test_helper_supports_existing_package_import_callers(self):
-        result = subprocess.run(  # nosec: B603
+        result = subprocess.run(
             [
                 sys.executable,
                 "-B",
@@ -456,7 +456,7 @@ class CompleteGitRangeTests(unittest.TestCase):
             "GIT_COMMITTER_NAME": "Fixture",
             "GIT_COMMITTER_EMAIL": "fixture@example.invalid",
         }
-        return subprocess.check_output(  # nosec: B607, B603
+        return subprocess.check_output(
             [
                 "git",
                 "-c",
