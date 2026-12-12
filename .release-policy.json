@@ -71,7 +71,7 @@
   "single_entry_ci": true,
   "release_notes": "CHANGELOG.md",
   "fuzzing": {
-    "toolkit_ref": "404d6d2dbf5976768f2d0442f2d8104110af0062"
+    "toolkit_ref": "680026efc3cdc7368c03892479f60c3afdca9ac8"
   },
   "toolkit_revision": "404d6d2dbf5976768f2d0442f2d8104110af0062",
   "change_scope": {
