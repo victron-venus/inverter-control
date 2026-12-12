@@ -403,7 +403,10 @@ def _kill_live_owned_leader(
 def _live_group_members(pgid: int) -> set[int] | None:
     """Live members of pgid, or None when the host cannot list them."""
     try:
-        listing = subprocess.run(
+        # `ps` is a system utility looked up via PATH and `pgid` is an internally
+        # derived int, not untrusted input; this is process-group cleanup, not
+        # arbitrary command execution. Bandit B607/B603 are false positives here.
+        listing = subprocess.run(  # nosec: B607, B603
             ["ps", "-o", "pid=,stat=", "-g", str(pgid)],
             capture_output=True, text=True, timeout=CLEANUP_TIMEOUT_SECONDS, check=False,
         )
