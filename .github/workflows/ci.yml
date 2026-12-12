@@ -4,7 +4,7 @@ permissions:
 jobs:
   ci:
     name: CI
-    uses: victron-venus/venus-os-ci-toolkit/.github/workflows/runner-ladder.yml@ec5489d4441ab8da4d96a3b629aa9bb19b3cb3ee
+    uses: victron-venus/venus-os-ci-toolkit/.github/workflows/runner-ladder.yml@edba69c6d76e8b5b6fd74f495d30651faf58e83a
     permissions:
       contents: read
       actions: write
