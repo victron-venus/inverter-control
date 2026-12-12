@@ -223,12 +223,21 @@ def test_custom_preflight_preserves_receipt_for_strict_publication(assets, build
             {"name": name, "size": len(data), "sha256": hashlib.sha256(data).hexdigest()}
             for name, data in before.items()
         ]
-        if attempt == 1:
-            with pytest.raises(ValueError, match="different package producer attempt"):
-                version_receipt.verify_receipts(assets, plan, payloads, policy, expected)
-        else:
-            verified = version_receipt.verify_receipts(assets, plan, payloads, policy, expected)
-            assert verified[0]["inputs"]["producer"] == expected
+        # An earlier attempt of the same run may qualify a failed-only rerun,
+        # so both recorded attempts are accepted for the current attempt 2.
+        verified = version_receipt.verify_receipts(assets, plan, payloads, policy, expected)
+        assert verified[0]["inputs"]["producer"] == receipt["producer"]
+    receipt["producer"] = version_receipt.producer_identity(
+        signatures.REPOSITORY, 123, 3, plan["source_sha"]
+    )
+    receipt_path.write_text(json.dumps(receipt))
+    payloads = [
+        {"name": path.name, "size": path.stat().st_size,
+         "sha256": hashlib.sha256(path.read_bytes()).hexdigest()}
+        for path in assets.iterdir()
+    ]
+    with pytest.raises(ValueError, match="different package producer attempt"):
+        version_receipt.verify_receipts(assets, plan, payloads, policy, expected)
 
 
 @pytest.mark.parametrize("mode", ["default", "absolute", "relative-parent", "symlink"])
