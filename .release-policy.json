@@ -62,7 +62,7 @@
         "ecosystem": "pep440"
       }
     ],
-    "toolkit_revision": "59fdf8a865dfc33eaf571af26979277158581edf",
+    "toolkit_revision": "1bc4765b8db50f06d443c2b1aa5006e6c7839d68",
     "required_build_receipts": [
       "release-inputs-package.json",
       "release-inputs-signature.json"
