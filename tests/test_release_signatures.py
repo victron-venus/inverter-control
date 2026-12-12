@@ -232,8 +232,11 @@ def test_custom_preflight_preserves_receipt_for_strict_publication(assets, build
     )
     receipt_path.write_text(json.dumps(receipt))
     payloads = [
-        {"name": path.name, "size": path.stat().st_size,
-         "sha256": hashlib.sha256(path.read_bytes()).hexdigest()}
+        {
+            "name": path.name,
+            "size": path.stat().st_size,
+            "sha256": hashlib.sha256(path.read_bytes()).hexdigest(),
+        }
         for path in assets.iterdir()
     ]
     with pytest.raises(ValueError, match="different package producer attempt"):
