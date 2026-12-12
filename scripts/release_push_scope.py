@@ -18,7 +18,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
-import subprocess  # nosec: B404
+import subprocess
 from pathlib import Path
 
 if __package__:

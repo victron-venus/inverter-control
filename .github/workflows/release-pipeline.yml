@@ -127,6 +127,7 @@ jobs:
     permissions:
       contents: read
       actions: write
+      security-events: write
   build:
     needs:
       - prepare
