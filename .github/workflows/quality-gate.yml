@@ -46,7 +46,6 @@ jobs:
     uses: ./.github/workflows/ci.yml
     permissions:
       contents: read
-      actions: write
     needs:
       - scope
       - workflow-contracts
@@ -55,8 +54,6 @@ jobs:
     uses: ./.github/workflows/codeql.yml
     permissions:
       contents: read
-      actions: write
-      security-events: write
     needs:
       - scope
       - workflow-contracts
@@ -64,7 +61,6 @@ jobs:
     uses: ./.github/workflows/release-security.yml
     permissions:
       contents: read
-      actions: write
     needs:
       - scope
       - workflow-contracts
@@ -72,7 +68,6 @@ jobs:
     uses: ./.github/workflows/dependency-review.yml
     permissions:
       contents: read
-      actions: write
     needs:
       - scope
       - workflow-contracts
@@ -81,7 +76,6 @@ jobs:
     uses: ./.github/workflows/toolkit-drift.yml
     permissions:
       contents: read
-      actions: write
     needs:
       - scope
       - workflow-contracts
