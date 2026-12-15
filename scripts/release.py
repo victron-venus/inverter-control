@@ -119,7 +119,8 @@ def resolve_version(config: dict, requested: str = "") -> str:
             # that file, so the plan is the only place the base still exists.
             plan = ROOT / ".release-plan.json"
             if plan.is_file():
-                return json.loads(plan.read_text())["version"]
+                # The notes and tags are keyed on the base, not the candidate.
+                return json.loads(plan.read_text())["base_version"]
             raise ValueError(f"Authored version must be X.Y.Z, got {authored!r}")
         return authored
     if config.get("version_file"):

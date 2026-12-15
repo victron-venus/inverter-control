@@ -39,7 +39,7 @@ concurrency:
 jobs:
   scope:
     name: Change scope
-    runs-on: ${{ fromJSON((vars.CI_RUNNER_MODE == 'self-hosted' || vars.CI_RUNNER_MODE == 'k3s') && (contains(fromJSON('["push","schedule","workflow_dispatch"]'), github.event_name) && github.ref == format('refs/heads/{0}', github.event.repository.default_branch)) && (vars.CI_RUNNER_RELEASE_LABELS || '[]') || (github.event.repository.private == true && '[]') || '["ubuntu-latest"]') }}
+    runs-on: ${{ fromJSON(((contains(fromJSON('["push","schedule","workflow_dispatch"]'), github.event_name) && github.ref == format('refs/heads/{0}', github.event.repository.default_branch)) && (vars.CI_RUNNER_PIN_RELEASE != '' && vars.CI_RUNNER_PIN_RELEASE)) || ((contains(fromJSON('["push","schedule","workflow_dispatch"]'), github.event_name) && github.ref == format('refs/heads/{0}', github.event.repository.default_branch)) && (vars.CI_RUNNER_RELEASE_LABELS != '' && vars.CI_RUNNER_RELEASE_LABELS)) || ((contains(fromJSON('["push","schedule","workflow_dispatch"]'), github.event_name) && github.ref == format('refs/heads/{0}', github.event.repository.default_branch)) && (vars.CI_RUNNER_LABELS != '' && vars.CI_RUNNER_LABELS)) || (vars.CI_RUNNER_HOSTED_LABELS != '' && vars.CI_RUNNER_HOSTED_LABELS) || (github.event.repository.private == true && '[]') || '["ubuntu-latest"]') }}
     timeout-minutes: 5
     outputs:
       run: ${{ steps.scope.outputs.run }}
@@ -66,7 +66,7 @@ jobs:
   prepare:
     needs: scope
     if: ${{ needs.scope.outputs.run == 'true' }}
-    runs-on: ${{ fromJSON((vars.CI_RUNNER_MODE == 'self-hosted' || vars.CI_RUNNER_MODE == 'k3s') && (contains(fromJSON('["push","schedule","workflow_dispatch"]'), github.event_name) && github.ref == format('refs/heads/{0}', github.event.repository.default_branch)) && (vars.CI_RUNNER_RELEASE_LABELS || '[]') || (github.event.repository.private == true && '[]') || '["ubuntu-latest"]') }}
+    runs-on: ${{ fromJSON(((contains(fromJSON('["push","schedule","workflow_dispatch"]'), github.event_name) && github.ref == format('refs/heads/{0}', github.event.repository.default_branch)) && (vars.CI_RUNNER_PIN_RELEASE != '' && vars.CI_RUNNER_PIN_RELEASE)) || ((contains(fromJSON('["push","schedule","workflow_dispatch"]'), github.event_name) && github.ref == format('refs/heads/{0}', github.event.repository.default_branch)) && (vars.CI_RUNNER_RELEASE_LABELS != '' && vars.CI_RUNNER_RELEASE_LABELS)) || ((contains(fromJSON('["push","schedule","workflow_dispatch"]'), github.event_name) && github.ref == format('refs/heads/{0}', github.event.repository.default_branch)) && (vars.CI_RUNNER_LABELS != '' && vars.CI_RUNNER_LABELS)) || (vars.CI_RUNNER_HOSTED_LABELS != '' && vars.CI_RUNNER_HOSTED_LABELS) || (github.event.repository.private == true && '[]') || '["ubuntu-latest"]') }}
     timeout-minutes: 30
     outputs:
       channel: ${{ steps.metadata.outputs.channel }}
@@ -149,7 +149,7 @@ jobs:
       - build
       - fuzz
     if: ${{ always() && (needs.prepare.outputs.build == 'true' || needs.prepare.outputs.status == 'version-required') }}
-    runs-on: ${{ fromJSON((vars.CI_RUNNER_MODE == 'self-hosted' || vars.CI_RUNNER_MODE == 'k3s') && (contains(fromJSON('["push","schedule","workflow_dispatch"]'), github.event_name) && github.ref == format('refs/heads/{0}', github.event.repository.default_branch)) && (vars.CI_RUNNER_RELEASE_LABELS || '[]') || (github.event.repository.private == true && '[]') || '["ubuntu-latest"]') }}
+    runs-on: ${{ fromJSON(((contains(fromJSON('["push","schedule","workflow_dispatch"]'), github.event_name) && github.ref == format('refs/heads/{0}', github.event.repository.default_branch)) && (vars.CI_RUNNER_PIN_RELEASE != '' && vars.CI_RUNNER_PIN_RELEASE)) || ((contains(fromJSON('["push","schedule","workflow_dispatch"]'), github.event_name) && github.ref == format('refs/heads/{0}', github.event.repository.default_branch)) && (vars.CI_RUNNER_RELEASE_LABELS != '' && vars.CI_RUNNER_RELEASE_LABELS)) || ((contains(fromJSON('["push","schedule","workflow_dispatch"]'), github.event_name) && github.ref == format('refs/heads/{0}', github.event.repository.default_branch)) && (vars.CI_RUNNER_LABELS != '' && vars.CI_RUNNER_LABELS)) || (vars.CI_RUNNER_HOSTED_LABELS != '' && vars.CI_RUNNER_HOSTED_LABELS) || (github.event.repository.private == true && '[]') || '["ubuntu-latest"]') }}
     timeout-minutes: 5
     steps:
       - name: Harden the runner (Audit all outbound calls)
@@ -178,7 +178,7 @@ jobs:
       - prepare
       - gate
     if: ${{ !cancelled() && needs.gate.result == 'success' && needs.prepare.outputs.build == 'true' && needs.prepare.outputs.channel != 'stable' && vars.RELEASE_CHANNELS_ENABLED == 'true' }}
-    runs-on: ${{ fromJSON((vars.CI_RUNNER_MODE == 'self-hosted' || vars.CI_RUNNER_MODE == 'k3s') && (contains(fromJSON('["push","schedule","workflow_dispatch"]'), github.event_name) && github.ref == format('refs/heads/{0}', github.event.repository.default_branch)) && (vars.CI_RUNNER_RELEASE_LABELS || '[]') || (github.event.repository.private == true && '[]') || '["ubuntu-latest"]') }}
+    runs-on: ${{ fromJSON(((contains(fromJSON('["push","schedule","workflow_dispatch"]'), github.event_name) && github.ref == format('refs/heads/{0}', github.event.repository.default_branch)) && (vars.CI_RUNNER_PIN_RELEASE != '' && vars.CI_RUNNER_PIN_RELEASE)) || ((contains(fromJSON('["push","schedule","workflow_dispatch"]'), github.event_name) && github.ref == format('refs/heads/{0}', github.event.repository.default_branch)) && (vars.CI_RUNNER_RELEASE_LABELS != '' && vars.CI_RUNNER_RELEASE_LABELS)) || ((contains(fromJSON('["push","schedule","workflow_dispatch"]'), github.event_name) && github.ref == format('refs/heads/{0}', github.event.repository.default_branch)) && (vars.CI_RUNNER_LABELS != '' && vars.CI_RUNNER_LABELS)) || (vars.CI_RUNNER_HOSTED_LABELS != '' && vars.CI_RUNNER_HOSTED_LABELS) || (github.event.repository.private == true && '[]') || '["ubuntu-latest"]') }}
     timeout-minutes: 30
     permissions:
       contents: write
@@ -239,7 +239,7 @@ jobs:
   stable:
     needs: prepare
     if: ${{ needs.prepare.outputs.channel == 'stable' && needs.prepare.outputs.build == 'false' }}
-    runs-on: ${{ fromJSON((vars.CI_RUNNER_MODE == 'self-hosted' || vars.CI_RUNNER_MODE == 'k3s') && (contains(fromJSON('["push","schedule","workflow_dispatch"]'), github.event_name) && github.ref == format('refs/heads/{0}', github.event.repository.default_branch)) && (vars.CI_RUNNER_RELEASE_LABELS || '[]') || (github.event.repository.private == true && '[]') || '["ubuntu-latest"]') }}
+    runs-on: ${{ fromJSON(((contains(fromJSON('["push","schedule","workflow_dispatch"]'), github.event_name) && github.ref == format('refs/heads/{0}', github.event.repository.default_branch)) && (vars.CI_RUNNER_PIN_RELEASE != '' && vars.CI_RUNNER_PIN_RELEASE)) || ((contains(fromJSON('["push","schedule","workflow_dispatch"]'), github.event_name) && github.ref == format('refs/heads/{0}', github.event.repository.default_branch)) && (vars.CI_RUNNER_RELEASE_LABELS != '' && vars.CI_RUNNER_RELEASE_LABELS)) || ((contains(fromJSON('["push","schedule","workflow_dispatch"]'), github.event_name) && github.ref == format('refs/heads/{0}', github.event.repository.default_branch)) && (vars.CI_RUNNER_LABELS != '' && vars.CI_RUNNER_LABELS)) || (vars.CI_RUNNER_HOSTED_LABELS != '' && vars.CI_RUNNER_HOSTED_LABELS) || (github.event.repository.private == true && '[]') || '["ubuntu-latest"]') }}
     timeout-minutes: 30
     environment: release
     permissions:
@@ -281,7 +281,7 @@ jobs:
       - prepare
       - gate
     if: ${{ !cancelled() && needs.gate.result == 'success' && needs.prepare.outputs.channel == 'stable' && needs.prepare.outputs.build == 'true' }}
-    runs-on: ${{ fromJSON((vars.CI_RUNNER_MODE == 'self-hosted' || vars.CI_RUNNER_MODE == 'k3s') && (contains(fromJSON('["push","schedule","workflow_dispatch"]'), github.event_name) && github.ref == format('refs/heads/{0}', github.event.repository.default_branch)) && (vars.CI_RUNNER_RELEASE_LABELS || '[]') || (github.event.repository.private == true && '[]') || '["ubuntu-latest"]') }}
+    runs-on: ${{ fromJSON(((contains(fromJSON('["push","schedule","workflow_dispatch"]'), github.event_name) && github.ref == format('refs/heads/{0}', github.event.repository.default_branch)) && (vars.CI_RUNNER_PIN_RELEASE != '' && vars.CI_RUNNER_PIN_RELEASE)) || ((contains(fromJSON('["push","schedule","workflow_dispatch"]'), github.event_name) && github.ref == format('refs/heads/{0}', github.event.repository.default_branch)) && (vars.CI_RUNNER_RELEASE_LABELS != '' && vars.CI_RUNNER_RELEASE_LABELS)) || ((contains(fromJSON('["push","schedule","workflow_dispatch"]'), github.event_name) && github.ref == format('refs/heads/{0}', github.event.repository.default_branch)) && (vars.CI_RUNNER_LABELS != '' && vars.CI_RUNNER_LABELS)) || (vars.CI_RUNNER_HOSTED_LABELS != '' && vars.CI_RUNNER_HOSTED_LABELS) || (github.event.repository.private == true && '[]') || '["ubuntu-latest"]') }}
     timeout-minutes: 30
     permissions:
       contents: write
@@ -343,9 +343,9 @@ jobs:
   fuzz:
     needs: prepare
     if: ${{ needs.prepare.outputs.build == 'true' && github.event.repository.private == false && github.event_name == 'workflow_dispatch' && github.event.inputs.channel == 'rc' && github.ref == format('refs/heads/{0}', github.event.repository.default_branch) }}
-    uses: victron-venus/venus-os-ci-toolkit/.github/workflows/fuzz.yml@c14a8435d94dbe6483357e59c2d1b87d8eef26e3 # main
+    uses: victron-venus/venus-os-ci-toolkit/.github/workflows/fuzz.yml@6ba263849368214d249e632b4f0f7fee05e0260f # main
     with:
-      toolkit-ref: c14a8435d94dbe6483357e59c2d1b87d8eef26e3
+      toolkit-ref: 6ba263849368214d249e632b4f0f7fee05e0260f
       release-plan-artifact: ${{ needs.prepare.outputs.plan_artifact }}
     permissions:
       contents: read
