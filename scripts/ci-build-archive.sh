@@ -22,9 +22,10 @@ from pathlib import Path
 root = Path(sys.argv[1])
 sys.path.insert(0, str(root / "scripts"))
 import version_plan
+import version_state
 
 policy = json.loads((root / ".release-policy.json").read_text(encoding="utf-8"))
-base = version_plan.read_base_version(root, policy)
+base = version_state.base_version(root, policy)
 source = subprocess.check_output(
     ["git", "-C", str(root), "rev-parse", "HEAD"], text=True
 ).strip()
