@@ -65,15 +65,14 @@ def test_release_archive_contains_complete_installer_payload(tmp_path):
     base = re.match(r"\d+\.\d+\.\d+", declared)
     assert base is not None
     version = base.group(0)
-    if declared != version:
-        # Candidate archives carry the frozen full version; local package checks
-        # need the committed base metadata, not a released prerelease version.
-        policy = json.loads((tmp_path / ".release-policy.json").read_text())
-        version_plan.sync_versions(
-            tmp_path,
-            policy,
-            version_plan.create_plan(version, "stable", None, "0" * 40, policy),
-        )
+    # Candidate archives carry the frozen full version; this local package check
+    # needs the stamped base metadata rather than the committed placeholders.
+    policy = json.loads((tmp_path / ".release-policy.json").read_text())
+    version_plan.sync_versions(
+        tmp_path,
+        policy,
+        version_plan.create_plan(version, "stable", None, "0" * 40, policy),
+    )
     # Test harness intentionally uses its fixture-controlled PATH.
     subprocess.run(  # nosec B603, B607
         ["bash", "scripts/package-release.sh", version, "rc"],

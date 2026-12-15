@@ -62,7 +62,7 @@
         "ecosystem": "pep440"
       }
     ],
-    "toolkit_revision": "2563d63d7e03230f9b885feb5cb1963cbc2e5fa9",
+    "toolkit_revision": "c14a8435d94dbe6483357e59c2d1b87d8eef26e3",
     "required_build_receipts": [
       "release-inputs-package.json",
       "release-inputs-signature.json"
@@ -71,7 +71,7 @@
   "single_entry_ci": true,
   "release_notes": "CHANGELOG.md",
   "fuzzing": {
-    "toolkit_ref": "2563d63d7e03230f9b885feb5cb1963cbc2e5fa9"
+    "toolkit_ref": "c14a8435d94dbe6483357e59c2d1b87d8eef26e3"
   },
   "toolkit_revision": "404d6d2dbf5976768f2d0442f2d8104110af0062",
   "change_scope": {
