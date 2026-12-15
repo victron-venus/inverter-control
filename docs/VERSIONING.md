@@ -403,7 +403,7 @@ returns data and never writes; the fixture owns its scratch tree:
 import version_fixture
 
 base = version_fixture.committed_base(root, policy)
-inputs = version_fixture.input_bytes(root, policy)          # {path: bytes}
+inputs = version_fixture.input_bytes(root, policy)  # {path: bytes}
 patched = version_fixture.materialized_inputs(root, policy, base)
 ```
 
