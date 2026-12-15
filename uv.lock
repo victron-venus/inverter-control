@@ -237,7 +237,7 @@ wheels = [
 
 [[package]]
 name = "inverter-control"
-version = "1.23.11"
+version = "0.0.0+state"
 source = { editable = "." }
 dependencies = [
     { name = "certifi" },
