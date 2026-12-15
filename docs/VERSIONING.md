@@ -43,11 +43,13 @@ promotion profile, and allocated native build number. Every platform downloads
 the same immutable Actions plan artifact and runs:
 
 ```bash
-python3 scripts/version_plan.py sync --plan .release-plan.json
+python3 scripts/apply_release_plan.py --plan .release-plan.json
 ```
 
-The synchronizer checks checkout identity and owned source fields, changes only
-declared version inputs, and writes `.release-inputs.json`. Its file hashes and
+The command checks checkout identity and owned source fields, changes only
+declared version inputs, and writes `.release-inputs.json`. A tree that declares
+`version_state` carries placeholders those fields cannot match, so the same
+command stamps the frozen identity over them instead of syncing. Its file hashes and
 effective-input digest distinguish committed source from the build overlay.
 `main` and the source tag retain the base version: reproducing a candidate also
 requires its saved plan. Automatic per-candidate version commits are not enabled
@@ -326,3 +328,43 @@ Update producers and collectors together with the release installer. Projects
 using shared RC fuzzing must also pin a toolkit revision whose fuzz workflow emits
 the attempt-scoped artifact name. Updating only the publisher is deliberately
 insufficient. Previously published releases keep their original immutable evidence.
+
+## One authored number
+
+A consumer may declare a top-level `version_state`, which makes the tree carry one
+authored release number in a single file and nothing publishable anywhere else:
+
+```json
+"version_state": {"file": "VERSION"},
+"versioning": {
+  "schema": 1,
+  "files": [
+    {"path": "pyproject.toml", "format": "toml", "field": "project.version", "value": "package"},
+    {"path": "uv.lock", "format": "uv-lock", "package": "example", "value": "package"}
+  ]
+}
+```
+
+Every declared file then carries a placeholder instead of a release: a PEP 440
+local version (`0.0.0+state`) for Python inputs, a semver prerelease
+(`0.0.0-state`) for npm and Cargo manifests, and a zero base (`0.0.0`) for Apple
+metadata that accepts only numeric components. A local version is not publishable:
+PyPI must not accept local version identifiers.
+
+`VERSION` is the only file a bump touches, and the preparation PR holds one line:
+
+```bash
+python3 scripts/release.py prepare-version --bump minor --pr
+python3 scripts/version_state.py check
+python3 scripts/version_state.py stamp --plan .release-plan.json
+```
+
+The release build stamps the frozen plan identity over the placeholders instead of
+running the plan synchronizer, because the committed inputs are placeholders and
+the plan synchronizer verifies committed base fields. The stamped run writes the
+same `.release-inputs.json` evidence the synchronizer wrote, so receipts and
+effective-input digests are unchanged. `version_state.py guard` fails closed on an
+artifact or OCI label that still carries a placeholder, and publication refuses a
+version carrying a local label. The `release-version-state` branch keeps the plan
+ledger (channel, sequence, source SHA, build counter); it is not a second source
+of the base number.
