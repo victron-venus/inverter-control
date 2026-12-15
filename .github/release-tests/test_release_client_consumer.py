@@ -88,11 +88,13 @@ class ClientTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)
             (root / "VERSION").write_text("1.2.3-beta.1\n")
-            (root / ".release-plan.json").write_text('{"version": "1.2.3-beta.1"}')
+            (root / ".release-plan.json").write_text(
+                '{"base_version": "1.2.3", "version": "1.2.3-beta.1"}'
+            )
             with mock.patch.object(client, "ROOT", root):
                 self.assertEqual(
                     client.resolve_version({"version_state": {"file": "VERSION"}}),
-                    "1.2.3-beta.1",
+                    "1.2.3",
                 )
                 (root / ".release-plan.json").unlink()
                 with self.assertRaises(ValueError):
