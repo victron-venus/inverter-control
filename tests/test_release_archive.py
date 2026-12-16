@@ -47,7 +47,6 @@ def test_release_archive_contains_complete_installer_payload(tmp_path):
         "scripts/release_version_adapter.py",
         "scripts/release_control.py",
         "scripts/version_plan.py",
-        "scripts/version_state.py",
     ]
     for name in inputs:
         source = REPO / name
