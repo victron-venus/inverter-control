@@ -529,8 +529,20 @@ class ChangeScopeTests(unittest.TestCase):
         self.commit()
         result, output = self.cli("--documentation-paths-json", '["vendor/README.md"]')
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertEqual(json.loads(result.stdout), {"run": False, "reason": "documentation-only"})
-        self.assertEqual(output, "existing=value\nrun=false\nreason=documentation-only\n")
+        self.assertEqual(
+            json.loads(result.stdout),
+            {
+                "run": False,
+                "reason": "documentation-only",
+                "platform": True,
+                "platform_reason": "no-platform-surface",
+            },
+        )
+        self.assertEqual(
+            output,
+            "existing=value\nrun=false\nreason=documentation-only\n"
+            "platform=true\nplatform_reason=no-platform-surface\n",
+        )
 
     def test_cli_repeated_paths_and_required_json(self):
         """Both CLI forms preserve required-input precedence over exceptions."""
