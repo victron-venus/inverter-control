@@ -109,6 +109,8 @@ jobs:
             .github/requirements-fuzz.txt
             .github/requirements-workflow-contracts.txt
       - run: 'python3 -m pip install --require-hashes --only-binary=:all: -r .github/requirements-workflow-contracts.txt'
+      - name: Verify uv.lock records every pinned requirement
+        run: python3 scripts/check_locked_dependencies.py
       - run: python3 scripts/workflow_contracts.py
       - run: python3 scripts/workflow_contracts.py --workflow-layout
       - run: python3 -m unittest discover -s .github/workflow-tests -p 'test_*.py'
