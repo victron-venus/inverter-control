@@ -10,7 +10,7 @@ import zipfile
 from email.parser import Parser
 from pathlib import Path
 
-EXPECTED = {"cffi": "2.1.1", "cryptography": "50.0.2", "pycparser": "3.1"}
+EXPECTED = {"cffi": "2.1.1", "cryptography": "51.0.1", "pycparser": "3.1"}
 IMAGES = {
     "build": "python:3.12.13-bookworm@sha256:3cd9086bdb30f7c9bc08a3fa621d9842e0d3f6f9291aeb4677e0547817c10b12",
     "verify": "python:3.12.13-slim-bookworm@sha256:4766d8b510c428e595d74b9cc5bbb2fae8e26316fffb4adc89908d79aacd58a2",
