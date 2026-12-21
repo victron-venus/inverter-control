@@ -1,6 +1,6 @@
 # Offline TLS dependencies on ARMv7
 
-The TLS key check adds `cryptography==50.0.2`, `cffi==2.1.1` and `pycparser==3.1`
+The TLS key check adds `cryptography==51.0.1`, `cffi==2.1.1` and `pycparser==3.1`
 to the runtime. The native source archive does not contain or install dependencies. New signed
 releases also provide a separate versioned TLS bundle; verify both payloads using
 [the release signature instructions](release-signatures.md).
