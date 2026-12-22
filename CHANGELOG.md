@@ -5,7 +5,28 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [1.23.12] - Unreleased
+## [1.23.13] - Unreleased
+
+### Changed
+
+- ci: render the toolkit pin at 15f3990e (#498)
+- ci: render the toolkit pin at d6d58413 (#497)
+- ci: render the toolkit pin at 9b25982f (#496)
+- chore(deps): update application dependencies (major) (#493)
+- chore(deps): update application dependencies (#491)
+- ci: render the toolkit pin at e85d150a (#494)
+- ci: render the toolkit pin at f10f62fe (#492)
+- chore(deps): update github actions and reusable workflows (#487)
+
+### Upgrade
+
+TODO(release-owner)
+
+### Security
+
+TODO(release-owner)
+
+## [1.23.12] - 2026-12-20
 
 ### Fixed
 
